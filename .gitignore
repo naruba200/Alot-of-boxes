@@ -1,0 +1,11 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+app/src/main/assets/models/*.onnx
+app/src/main/assets/sample.jpg

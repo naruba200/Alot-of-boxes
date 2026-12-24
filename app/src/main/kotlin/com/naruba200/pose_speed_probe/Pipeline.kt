@@ -1,0 +1,701 @@
+package com.naruba200.pose_speed_probe
+
+import ai.onnxruntime.OnnxJavaType
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Rect
+import android.media.ExifInterface
+import java.io.ByteArrayInputStream
+import java.nio.ByteBuffer
+import java.nio.FloatBuffer
+import kotlin.math.*
+
+// Real pipeline: RTMDet person -> InstantHMR fit2 -> mhr-body -> v8 boxes.
+// CPU execution provider only. XNNPACK was removed 2026-12-24: on the
+// Dimensity 1050 test phone it silently contracted the whole pose
+// (boxes shrunk to head/shoulder, skeleton contracted) while the same
+// models + logic on WASM (HTML) and native CPU EP agree to <0.4px.
+// NNAPI also rejected earlier: 29s compile + non-finite output.
+// Sessions stay alive for the whole process, like the HTML page:
+// recreating them per crop re-read/decompressed the 83 MB fit model
+// and repaid ~0.9 s of session creation on every multicrop run,
+// which was the main reason the app felt far slower than HTML.
+class Pipeline(private val ctx: Context) {
+    private val env: OrtEnvironment get() = OrtEnvironment.getEnvironment()
+
+    private fun options(model: String): OrtSession.SessionOptions {
+        val o = OrtSession.SessionOptions()
+        o.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+        o.setInterOpNumThreads(1)
+        o.addConfigEntry("session.intra_op.allow_spinning", "0")
+        // CPU EP only, still no XNNPACK/NNAPI. The v4 probe measured
+        // fit at 449.6 ms with intra=2; the app had dropped to intra=1.
+        // Fit is the heavy graph, give it up to 4 threads.
+        val cores = Runtime.getRuntime().availableProcessors()
+        o.setIntraOpNumThreads(
+            if (model.contains("instanthmr")) min(4, max(2, cores / 2)) else 2
+        )
+        return o
+    }
+
+    private fun session(model: String): OrtSession {
+        synchronized(SESSIONS) {
+            SESSIONS[model]?.let { return it }
+            val bytes = ctx.assets.open("models/$model").readBytes()
+            val opts = options(model)
+            val created = env.createSession(bytes, opts)
+            // Options object must outlive creation only; session keeps
+            // its own copy of the settings.
+            try { opts.close() } catch (_: Throwable) { }
+            SESSIONS[model] = created
+            return created
+        }
+    }
+
+    private fun <T> withSession(model: String, block: (OrtSession) -> T): T =
+        block(session(model))
+
+
+    // ---- Full HTML pipeline: detector guard + adaptive multicrop 1/3/7 ----
+    private class Run(
+        val name: String, val box: DoubleArray,
+        val joints2d: Array<DoubleArray>, val rib: Box3D, val pelvis: Box3D
+    )
+    private class Det(val box: DoubleArray, val score: Double)
+
+    fun analyze(bmp: Bitmap): PoseResult {
+        val w = bmp.width; val h = bmp.height
+        // Read pixels once per image; every crop reuses them instead of
+        // re-copying the full bitmap inside each fit run.
+        val imgPx = IntArray(w * h)
+        bmp.getPixels(imgPx, 0, w, 0, 0, w, h)
+        val detections = detectAll(bmp)
+        val manual = doubleArrayOf(0.08, 0.03, 0.92, 0.97)
+        val cache = HashMap<String, Run>()
+        fun runCached(name: String, box: DoubleArray): Run {
+            val key = box.joinToString(",") { "%.5f".format(it) }
+            cache[key]?.let { return Run(name, box, it.joints2d, it.rib, it.pelvis) }
+            val fit = fit(bmp, imgPx, box)
+            val (joints3d, vertices) = body(fit.mhr, fit.shape)
+            val (rib, pelvis) = Boxes.derive(
+                joints3d, vertices, fit.camTrans, fit.joints2d, box, w, h
+            )
+            val r = Run(name, box, fit.joints2d, rib, pelvis)
+            cache[key] = r
+            return r
+        }
+
+        val fallback = runCached("fallback", manual)
+        var selected: Det? = detections.firstOrNull()
+        var base: DoubleArray = selected?.box ?: manual
+        var runs: MutableList<Run>
+        var guardTriggered = false
+        var guardFallback = false
+
+        if (selected != null) {
+            val sel = selected!!
+            val geom = geometryReasons(base, detections, 0)
+            val tiny = geom.any { it == "tiny" }
+            val firstRun = if (tiny) null else runCached("tight", base)
+            val reasons = LinkedHashSet<String>(geom)
+            if (firstRun != null) reasons.addAll(guardTrigger(firstRun, base, fallback, w, h))
+            if (reasons.isEmpty()) {
+                runs = mutableListOf(firstRun!!)
+            } else {
+                guardTriggered = true
+                data class Cand(val name: String, val box: DoubleArray, val score: Double, val run: Run, val det: Det?)
+                val cands = mutableListOf<Cand>()
+                if (firstRun != null) cands.add(Cand("guard-selected", base, sel.score, firstRun, sel))
+                val rival = detections.withIndex()
+                    .filter { it.index != 0 && iou(it.value.box, base) < 0.85 &&
+                        geometryReasons(it.value.box, emptyList(), -1).isEmpty() }
+                    .maxByOrNull { it.value.score }
+                if (rival != null) cands.add(Cand("guard-rival", rival.value.box, rival.value.score,
+                    runCached("tight", rival.value.box), rival.value))
+                if (!tiny) {
+                    val exp = expandedGuardBox(base, fallback, w, h)
+                    if ((0..3).any { abs(exp[it] - base[it]) > 0.03 }) {
+                        cands.add(Cand("guard-expanded", exp, sel.score * 0.9,
+                            runCached("tight", exp), sel))
+                    }
+                }
+                cands.add(Cand("guard-fallback", manual, 0.0, fallback, null))
+                val fm = guardMetrics(fallback, doubleArrayOf(0.0, 0.0, 1.0, 1.0), w, h)
+                val winner = cands.maxByOrNull { guardScore(it.name, it.box, it.score, it.run, fm, w, h) }!!
+                when (winner.name) {
+                    "guard-fallback" -> {
+                        guardFallback = true; base = manual; selected = null
+                        runs = mutableListOf(fallback)
+                    }
+                    "guard-selected" -> runs = mutableListOf(firstRun!!)
+                    else -> {
+                        base = winner.box
+                        if (winner.name == "guard-rival") selected = winner.det
+                        runs = mutableListOf(Run("tight", base, winner.run.joints2d, winner.run.rib, winner.run.pelvis))
+                    }
+                }
+            }
+        } else {
+            runs = mutableListOf(fallback)
+        }
+
+        var stability: Double? = null
+        var unstable = false
+        var best: Run
+        if (guardFallback) {
+            best = fallback
+        } else {
+            val variants = makeVariants(base)
+            // runs[0] is tight on base (or fallback=manual base when no detection)
+            if (selected == null && runs[0].box !== base) runs = mutableListOf(runCached("tight", base))
+            val initialU = uncertainty(runs[0], base, w, h, null)
+            val rivals = detections.filter { it !== selected && iou(it.box, base) < 0.5 }
+            val ambiguous = selected != null && rivals.any {
+                it.score >= 0.45 && selected!!.score - it.score < 0.18
+            }
+            val confident = selected != null &&
+                ((selected!!.score >= 0.55 && !ambiguous) || guardTriggered)
+            fun addVariants(range: IntRange) {
+                for (i in range) {
+                    val v = variants[i]
+                    if (runs.none { it.name == v.first }) runs.add(runCached(v.first, v.second))
+                }
+            }
+            when {
+                max(initialU.first, initialU.second) >= 0.35 -> {
+                    addVariants(1..6)
+                    val sel = selectStable(runs, w, h); best = sel.first; stability = sel.second
+                }
+                confident && plausible(runs[0], base, w, h) -> best = runs[0]
+                else -> {
+                    addVariants(1..2)
+                    var sel = selectStable(runs, w, h); best = sel.first; stability = sel.second
+                    val unc3 = uncertainty(best, base, w, h, runs)
+                    if ((stability ?: 0.0) > 0.015 || !plausible(best, base, w, h) ||
+                        max(unc3.first, unc3.second) >= 0.35) {
+                        addVariants(3..6)
+                        sel = selectStable(runs, w, h); best = sel.first; stability = sel.second
+                    }
+                }
+            }
+            unstable = (stability ?: 0.0) > 0.035
+        }
+
+        // Composite: skeleton from best, each box from its per-box medoid.
+        val ribMed = perBoxMedoid(runs, true, w, h)
+        val pelvisMed = perBoxMedoid(runs, false, w, h)
+        val rib = ribMed.rib.cloneBox()
+        val pelvis = pelvisMed.pelvis.cloneBox()
+        val composite = Run(best.name, base, best.joints2d, rib, pelvis)
+        val finalU = uncertainty(composite, base, w, h, runs)
+        rib.uncertainty = finalU.first; pelvis.uncertainty = finalU.second
+        Boxes.applyAutoImprove(rib, finalU.first, w, h)
+        Boxes.applyAutoImprove(pelvis, finalU.second, w, h)
+        if (max(finalU.first, finalU.second) >= 0.35) unstable = true
+        return PoseResult(
+            best.joints2d, rib, pelvis, base, selected?.score ?: 0.0,
+            runCount = runs.size, stability = stability,
+            unstable = unstable, guardUsed = guardTriggered
+        )
+    }
+
+    private fun iou(a: DoubleArray, b: DoubleArray): Double {
+        val iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+        val ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+        val inter = iw * ih
+        val areaA = (a[2] - a[0]) * (a[3] - a[1]); val areaB = (b[2] - b[0]) * (b[3] - b[1])
+        return inter / max(1e-9, areaA + areaB - inter)
+    }
+
+    private fun geometryReasons(box: DoubleArray, detections: List<Det>, selectedIndex: Int): List<String> {
+        val bw = box[2] - box[0]; val bh = box[3] - box[1]; val area = bw * bh
+        val out = mutableListOf<String>()
+        if (bw < 0.08 || bh < 0.12 || area < 0.025) out.add("tiny")
+        if (bw < 0.25 && (box[0] < 0.02 || box[2] > 0.98) &&
+            detections.withIndex().any { it.index != selectedIndex &&
+                (it.value.box[2] - it.value.box[0]) * (it.value.box[3] - it.value.box[1]) > 1.8 * area }) {
+            out.add("edge-strip")
+        }
+        return out
+    }
+
+    private class GuardM(
+        val torso: Double, val shoulderTorso: Double, val hipTorso: Double,
+        val center: DoubleArray, val coreInside: Int, val cornersInside: Int
+    )
+
+    private fun guardMetrics(run: Run, box: DoubleArray, w: Int, h: Int): GuardM {
+        val s = min(w, h).toDouble()
+        fun p(i: Int) = doubleArrayOf(run.joints2d[i][0] / s, run.joints2d[i][1] / s)
+        val sm = doubleArrayOf((p(5)[0] + p(6)[0]) / 2, (p(5)[1] + p(6)[1]) / 2)
+        val hm = doubleArrayOf((p(9)[0] + p(10)[0]) / 2, (p(9)[1] + p(10)[1]) / 2)
+        val torso = hypot(sm[0] - hm[0], sm[1] - hm[1])
+        val shoulder = hypot(p(67)[0] - p(68)[0], p(67)[1] - p(68)[1])
+        val hip = hypot(p(9)[0] - p(10)[0], p(9)[1] - p(10)[1])
+        val core = intArrayOf(5, 6, 9, 10, 67, 68, 69)
+        val xs = core.map { p(it)[0] }; val ys = core.map { p(it)[1] }
+        val center = doubleArrayOf(
+            (xs.min() + xs.max()) / 2 * s / w, (ys.min() + ys.max()) / 2 * s / h
+        )
+        val coreInside = core.count {
+            run.joints2d[it][0] in box[0] * w..box[2] * w &&
+                run.joints2d[it][1] in box[1] * h..box[3] * h
+        }
+        val cornersInside = (run.rib.corners2d + run.pelvis.corners2d).count {
+            it[0] in 0.0..w.toDouble() && it[1] in 0.0..h.toDouble()
+        }
+        return GuardM(torso, shoulder / max(torso, 1e-6), hip / max(torso, 1e-6),
+            center, coreInside, cornersInside)
+    }
+
+    private fun guardTrigger(run: Run, base: DoubleArray, fallback: Run, w: Int, h: Int): List<String> {
+        val out = mutableListOf<String>()
+        out.addAll(geometryReasons(base, emptyList(), -1))
+        val m = guardMetrics(run, base, w, h)
+        val fm = guardMetrics(fallback, doubleArrayOf(0.0, 0.0, 1.0, 1.0), w, h)
+        val dc = hypot(m.center[0] - fm.center[0], m.center[1] - fm.center[1])
+        if (m.shoulderTorso < 0.18 && m.hipTorso < 0.18 && dc > 0.12) out.add("collapsed")
+        if (m.torso < 0.12 && fm.torso > 0.25) out.add("torso-collapsed")
+        if (dc > 0.18) out.add("centre-far")
+        return out
+    }
+
+    private fun expandedGuardBox(base: DoubleArray, fallback: Run, w: Int, h: Int): DoubleArray {
+        val core = intArrayOf(5, 6, 9, 10, 67, 68, 69)
+        val xs = core.map { fallback.joints2d[it][0] / w }
+        val ys = core.map { fallback.joints2d[it][1] / h }
+        val pad = 0.04
+        return doubleArrayOf(
+            min(base[0], xs.min() - pad), min(base[1], ys.min() - pad),
+            max(base[2], xs.max() + pad), max(base[3], ys.max() + pad)
+        ).map { it.coerceIn(0.0, 1.0) }.toDoubleArray()
+    }
+
+    private fun guardScore(
+        name: String, box: DoubleArray, detScore: Double, run: Run, fm: GuardM, w: Int, h: Int
+    ): Double {
+        val m = guardMetrics(run, box, w, h)
+        var score = 0.6 * detScore + 1.4 * min(m.shoulderTorso, 0.7) + 1.1 * min(m.hipTorso, 0.4)
+        if (m.shoulderTorso < 0.18 && m.hipTorso < 0.18) score -= 1.2
+        score += if (m.torso in 0.10..0.80) 0.35 else -0.6
+        score += 0.45 * m.coreInside / 7 + 0.30 * m.cornersInside / 16
+        val bw = box[2] - box[0]; val bh = box[3] - box[1]
+        if (bw < 0.08 || bh < 0.12 || bw * bh < 0.025) score -= 2
+        if (name != "guard-fallback") {
+            val dc = hypot(m.center[0] - fm.center[0], m.center[1] - fm.center[1])
+            score -= 1.1 * min(dc, 0.6)
+        }
+        return score
+    }
+
+    private fun makeVariants(base: DoubleArray): List<Pair<String, DoubleArray>> {
+        val bw = base[2] - base[0]; val bh = base[3] - base[1]
+        val cx = (base[0] + base[2]) / 2; val cy = (base[1] + base[3]) / 2
+        fun make(name: String, scale: Double, dx: Double, dy: Double) = name to doubleArrayOf(
+            cx - bw * scale / 2 + dx * bw, cy - bh * scale / 2 + dy * bh,
+            cx + bw * scale / 2 + dx * bw, cy + bh * scale / 2 + dy * bh
+        ).map { it.coerceIn(0.0, 1.0) }.toDoubleArray()
+        return listOf(
+            make("tight", 1.00, 0.0, 0.0), make("expand6", 1.06, 0.0, 0.0),
+            make("expand12", 1.12, 0.0, 0.0), make("left3", 1.06, -0.03, 0.0),
+            make("right3", 1.06, 0.03, 0.0), make("up3", 1.06, 0.0, -0.03),
+            make("down3", 1.06, 0.0, 0.03)
+        )
+    }
+
+    private fun plausible(run: Run, base: DoubleArray, w: Int, h: Int): Boolean {
+        val core = intArrayOf(5, 6, 9, 10, 67, 68, 69)
+        for (i in core) {
+            val x = run.joints2d[i][0]; val y = run.joints2d[i][1]
+            if (!x.isFinite() || !y.isFinite()) return false
+            if (x < -0.15 * w || x > 1.15 * w || y < -0.15 * h || y > 1.15 * h) return false
+        }
+        fun dist(a: Int, b: Int) = hypot(
+            run.joints2d[a][0] - run.joints2d[b][0], run.joints2d[a][1] - run.joints2d[b][1])
+        val sm = doubleArrayOf((run.joints2d[5][0] + run.joints2d[6][0]) / 2,
+            (run.joints2d[5][1] + run.joints2d[6][1]) / 2)
+        val hm = doubleArrayOf((run.joints2d[9][0] + run.joints2d[10][0]) / 2,
+            (run.joints2d[9][1] + run.joints2d[10][1]) / 2)
+        val torsoPx = hypot(sm[0] - hm[0], sm[1] - hm[1])
+        val personH = max(1.0, (base[3] - base[1]) * h)
+        val personW = max(1.0, (base[2] - base[0]) * w)
+        if (torsoPx / personH < 0.10 || torsoPx / personH > 0.80) return false
+        if (dist(67, 68) / personW < 0.05 || dist(67, 68) / personW > 1.10) return false
+        if (dist(9, 10) / personW < 0.02 || dist(9, 10) / personW > 0.90) return false
+        for (c in run.rib.corners2d + run.pelvis.corners2d) {
+            if (!c[0].isFinite() || !c[1].isFinite()) return false
+            if (c[0] < -0.4 * w || c[0] > 1.4 * w || c[1] < -0.4 * h || c[1] > 1.4 * h) return false
+        }
+        return true
+    }
+
+    private fun resultDistance(a: Run, b: Run, w: Int, h: Int): Double {
+        val core = intArrayOf(5, 6, 9, 10, 67, 68, 69)
+        var s = 0.0
+        for (i in core) {
+            val dx = (a.joints2d[i][0] - b.joints2d[i][0]) / w
+            val dy = (a.joints2d[i][1] - b.joints2d[i][1]) / h
+            s += dx * dx + dy * dy
+        }
+        var bs = 0.0
+        val ac = a.rib.corners2d + a.pelvis.corners2d
+        val bc = b.rib.corners2d + b.pelvis.corners2d
+        for (i in 0 until 16) {
+            val dx = (ac[i][0] - bc[i][0]) / w; val dy = (ac[i][1] - bc[i][1]) / h
+            bs += dx * dx + dy * dy
+        }
+        return sqrt(s / 7) + 0.5 * sqrt(bs / 16)
+    }
+
+    private fun selectStable(runs: List<Run>, w: Int, h: Int): Pair<Run, Double> {
+        var best: Run = runs[0]; var bestMedian = Double.MAX_VALUE
+        for (i in runs.indices) {
+            val ds = runs.indices.map { j ->
+                if (i == j) 0.0 else resultDistance(runs[i], runs[j], w, h)
+            }.sorted()
+            val median = ds[runs.size / 2]
+            if (median < bestMedian) { bestMedian = median; best = runs[i] }
+        }
+        return best to bestMedian
+    }
+
+    private fun boxCornerDistance(a: Run, b: Run, rib: Boolean, w: Int, h: Int): Double {
+        val ac = if (rib) a.rib.corners2d else a.pelvis.corners2d
+        val bc = if (rib) b.rib.corners2d else b.pelvis.corners2d
+        var s = 0.0
+        for (i in 0 until 8) {
+            val dx = (ac[i][0] - bc[i][0]) / w; val dy = (ac[i][1] - bc[i][1]) / h
+            s += dx * dx + dy * dy
+        }
+        return sqrt(s / 8)
+    }
+
+    private fun perBoxMedoid(runs: List<Run>, rib: Boolean, w: Int, h: Int): Run {
+        var best: Run = runs[0]; var bestMedian = Double.MAX_VALUE
+        for (i in runs.indices) {
+            val ds = runs.indices.map { j ->
+                if (i == j) 0.0 else boxCornerDistance(runs[i], runs[j], rib, w, h)
+            }.sorted()
+            val median = ds[runs.size / 2]
+            if (median < bestMedian) { bestMedian = median; best = runs[i] }
+        }
+        return best
+    }
+
+    private fun perBoxMedianDistance(runs: List<Run>, rib: Boolean, w: Int, h: Int): Double {
+        var bestMedian = Double.MAX_VALUE
+        for (i in runs.indices) {
+            val ds = runs.indices.map { j ->
+                if (i == j) 0.0 else boxCornerDistance(runs[i], runs[j], rib, w, h)
+            }.sorted()
+            bestMedian = min(bestMedian, ds[runs.size / 2])
+        }
+        return bestMedian
+    }
+
+    // HTML §7 per-box uncertainty; returns rib to pelvis.
+    private fun uncertainty(
+        run: Run, base: DoubleArray, w: Int, h: Int, runs: List<Run>?
+    ): Pair<Double, Double> {
+        val j = run.joints2d
+        val sm = doubleArrayOf((j[5][0] + j[6][0]) / 2, (j[5][1] + j[6][1]) / 2)
+        val hm = doubleArrayOf((j[9][0] + j[10][0]) / 2, (j[9][1] + j[10][1]) / 2)
+        val torso = max(hypot(sm[0] - hm[0], sm[1] - hm[1]), 1e-6)
+        val leanDeg = atan2(abs(sm[0] - hm[0]), abs(sm[1] - hm[1]) + 1e-6) * 180 / PI
+        val lean = smoothstep(leanDeg, 10.0, 35.0)
+        val centerOff = smoothstep(abs(sm[0] - hm[0]) / torso, 0.12, 0.45)
+        fun dist(a: Int, b: Int) = hypot(j[a][0] - j[b][0], j[a][1] - j[b][1])
+        val shoulder = dist(67, 68); val hip = dist(9, 10)
+        val ratio = shoulder / max(hip, 1e-6)
+        fun score(box: Box3D, ids: IntArray, isRib: Boolean): Double {
+            val facing = clamp((0.70 - abs(box.axes.anterior.z)) / 0.70, 0.0, 1.0)
+            val proportion = if (isRib) {
+                smoothstep(abs(ln(max(ratio, 1e-6) / 2)), 0.35, 1.2)
+            } else {
+                max(
+                    smoothstep(abs(ln(max(ratio, 1e-6) / 2)), 0.5, 1.4),
+                    smoothstep(abs(ln(max(hip / torso, 1e-6) / 0.32)), 0.45, 1.1)
+                )
+            }
+            val jOut = ids.count {
+                j[it][0] < base[0] * w || j[it][0] > base[2] * w ||
+                    j[it][1] < base[1] * h || j[it][1] > base[3] * h
+            }.toDouble() / ids.size
+            val cOut = box.corners2d.count {
+                it[0] < 0 || it[0] > w || it[1] < 0 || it[1] > h
+            }.toDouble() / 8
+            val outside = clamp(0.7 * jOut + 0.6 * cOut, 0.0, 1.0)
+            val baseScore = 0.42 * facing + 0.14 * lean + 0.12 * centerOff +
+                0.17 * proportion + 0.15 * outside
+            if (runs == null || runs.size <= 1) return baseScore
+            val med = perBoxMedoid(runs, isRib, w, h)
+            val disagreement = perBoxMedianDistance(runs, isRib, w, h)
+            fun signOf(r: Run): Double {
+                val z = if (isRib) r.rib.axes.anterior.z else r.pelvis.axes.anterior.z
+                return if (z > 0) 1.0 else if (z < 0) -1.0 else 1.0
+            }
+            val medSign = signOf(med)
+            val flipRate = runs.count { signOf(it) != medSign }.toDouble() / runs.size
+            val disagreementComponent = clamp(
+                max(smoothstep(disagreement, 0.008, 0.045), flipRate * 1.4), 0.0, 1.0)
+            return clamp(0.78 * baseScore + 0.22 * disagreementComponent, 0.0, 1.0)
+        }
+        return score(run.rib, intArrayOf(5, 6, 67, 68, 69), true) to
+            score(run.pelvis, intArrayOf(9, 10, 5, 6), false)
+    }
+
+    class NoPersonException : Exception("no person")
+
+    private fun detectAll(bmp: Bitmap): List<Det> {
+        val found = mutableListOf<Det>()
+        withSession("rtmdet_nano_person.onnx") { det ->
+            val size = 320
+            val ratio = min(size.toDouble() / bmp.width, size.toDouble() / bmp.height)
+            val rw = (bmp.width * ratio).roundToInt(); val rh = (bmp.height * ratio).roundToInt()
+            val canvasBmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(canvasBmp)
+            canvas.drawColor(Color.rgb(114, 114, 114))
+            canvas.drawBitmap(bmp, null, Rect(0, 0, rw, rh), Paint(Paint.FILTER_BITMAP_FLAG))
+            val px = IntArray(size * size)
+            canvasBmp.getPixels(px, 0, size, 0, 0, size, size)
+            canvasBmp.recycle()
+            val mean = doubleArrayOf(103.53, 116.28, 123.675)
+            val std = doubleArrayOf(57.375, 57.12, 58.395)
+            val plane = size * size
+            val data = FloatArray(3 * plane)
+            for (i in 0 until plane) {
+                val c = px[i]
+                data[i] = (((c and 0xFF) - mean[0]) / std[0]).toFloat()
+                data[plane + i] = ((((c shr 8) and 0xFF) - mean[1]) / std[1]).toFloat()
+                data[2 * plane + i] = ((((c shr 16) and 0xFF) - mean[2]) / std[2]).toFloat()
+            }
+            OnnxTensor.createTensor(env, FloatBuffer.wrap(data), longArrayOf(1, 3, 320, 320)).use { input ->
+                det.run(mapOf("input" to input)).use { out ->
+                    val dets = out.get("dets").get() as OnnxTensor
+                    val labels = out.get("labels").get() as OnnxTensor
+                    val d = dets.floatBuffer; val l = labels.longBuffer
+                    val n = dets.info.shape[1].toInt()
+                    for (i in 0 until n) {
+                        if (l.get(i) != 0L) continue
+                        val sc = d.get(i * 5 + 4).toDouble()
+                        if (sc < 0.25) continue
+                        val box = doubleArrayOf(
+                            d.get(i * 5) / ratio / bmp.width, d.get(i * 5 + 1) / ratio / bmp.height,
+                            d.get(i * 5 + 2) / ratio / bmp.width, d.get(i * 5 + 3) / ratio / bmp.height
+                        ).map { it.coerceIn(0.0, 1.0) }.toDoubleArray()
+                        if (box[2] - box[0] > 0.02 && box[3] - box[1] > 0.02) {
+                            found.add(Det(box, sc))
+                        }
+                    }
+                }
+            }
+        }
+        val kept = mutableListOf<Det>()
+        for (det in found.sortedByDescending { it.score }) {
+            if (kept.all { iou(it.box, det.box) <= 0.5 }) {
+                kept.add(det)
+                if (kept.size >= 8) break
+            }
+        }
+        return kept
+    }
+
+    private class FitOut(
+        val mhr: FloatArray, val shape: FloatArray,
+        val joints2d: Array<DoubleArray>, val camTrans: Vec3
+    )
+
+    private fun fit(bmp: Bitmap, imgPx: IntArray, person: DoubleArray): FitOut {
+        var result: FitOut? = null
+        withSession("instanthmr-medium-fit2.onnx") { fit ->
+            val w = bmp.width; val h = bmp.height
+            val focal = 1.05 * hypot(w.toDouble(), h.toDouble())
+            var box = doubleArrayOf(person[0] * w, person[1] * h, person[2] * w, person[3] * h)
+            run {
+                val cx0 = (box[0] + box[2]) / 2; val cy0 = (box[1] + box[3]) / 2
+                val hw = (box[2] - box[0]) / 0.866 / 2; val hh = (box[3] - box[1]) / 0.866 / 2
+                box = doubleArrayOf(cx0 - hw, cy0 - hh, cx0 + hw, cy0 + hh)
+            }
+            val cx = (box[0] + box[2]) / 2; val cy = (box[1] + box[3]) / 2
+            val image = ByteArray(2 * 288 * 288 * 3)
+            val cliff = FloatArray(6); val cropBox = FloatArray(8)
+            for ((index, cropScale) in listOf(0.9, 0.7).withIndex()) {
+                val cropSize = max(box[2] - box[0], box[3] - box[1]) * cropScale
+                cliff[index * 3] = atan((cx - w / 2.0) / focal).toFloat()
+                cliff[index * 3 + 1] = atan((cy - h / 2.0) / focal).toFloat()
+                cliff[index * 3 + 2] = (cropSize / focal).toFloat()
+                val side = cropSize * 1.2
+                val ix1 = floor(cx - side / 2).toInt(); val iy1 = floor(cy - side / 2).toInt()
+                val ix2 = ceil(cx - side / 2 + side).toInt(); val iy2 = ceil(cy - side / 2 + side).toInt()
+                cropBox[index * 4] = ix1.toFloat(); cropBox[index * 4 + 1] = iy1.toFloat()
+                cropBox[index * 4 + 2] = (ix2 - ix1).toFloat(); cropBox[index * 4 + 3] = (iy2 - iy1).toFloat()
+                cropInto(imgPx, w, h, ix1, iy1, ix2, iy2, image, index * 288 * 288 * 3)
+            }
+            val cam = floatArrayOf(focal.toFloat(), w / 2f, h / 2f)
+            val tensors = mutableListOf<OnnxTensor>()
+            try {
+                val imgT = OnnxTensor.createTensor(env, ByteBuffer.wrap(image), longArrayOf(2, 288, 288, 3), OnnxJavaType.UINT8)
+                val cliffT = OnnxTensor.createTensor(env, FloatBuffer.wrap(cliff), longArrayOf(2, 3))
+                val cropT = OnnxTensor.createTensor(env, FloatBuffer.wrap(cropBox), longArrayOf(2, 4))
+                val camT = OnnxTensor.createTensor(env, FloatBuffer.wrap(cam), longArrayOf(1, 3))
+                tensors.addAll(listOf(imgT, cliffT, cropT, camT))
+                fit.run(mapOf("image" to imgT, "cliff_cond" to cliffT, "crop_box" to cropT, "cam" to camT)).use { out ->
+                    val mhr = readFloats(out.get("mhr_params").get() as OnnxTensor)
+                    val shape = readFloats(out.get("shape_params").get() as OnnxTensor)
+                    val j2 = readFloats(out.get("joints_2d").get() as OnnxTensor)
+                    val ct = readFloats(out.get("cam_trans").get() as OnnxTensor)
+                    require(mhr.all { it.isFinite() } && j2.all { it.isFinite() }) { "non-finite fit" }
+                    val joints2d = Array(70) { i ->
+                        doubleArrayOf(j2.getOrElse(i * 2) { 0f }.toDouble(), j2.getOrElse(i * 2 + 1) { 0f }.toDouble())
+                    }
+                    val camTrans = Vec3(
+                        ct.getOrElse(0) { 0f }.toDouble(),
+                        ct.getOrElse(1) { 0f }.toDouble(),
+                        ct.getOrElse(2) { 0f }.toDouble()
+                    )
+                    result = FitOut(mhr, shape, joints2d, camTrans)
+                }
+            } finally {
+                tensors.forEach { try { it.close() } catch (_: Throwable) { } }
+            }
+        }
+        return result!!
+    }
+
+    private fun body(mhr: FloatArray, shape: FloatArray): Pair<Array<Vec3>, FloatArray> {
+        var out: Pair<Array<Vec3>, FloatArray>? = null
+        withSession("mhr-body.onnx") { body ->
+            val tensors = mutableListOf<OnnxTensor>()
+            try {
+                val mhrT = OnnxTensor.createTensor(env, FloatBuffer.wrap(mhr), longArrayOf(1, 204))
+                val shapeT = OnnxTensor.createTensor(env, FloatBuffer.wrap(shape), longArrayOf(1, 45))
+                tensors.addAll(listOf(mhrT, shapeT))
+                body.run(mapOf("mhr_params" to mhrT, "shape_params" to shapeT)).use { o ->
+                    val j = readFloats(o.get("joints_3d").get() as OnnxTensor)
+                    val v = readFloats(o.get("vertices").get() as OnnxTensor)
+                    require(j.all { it.isFinite() } && v.all { it.isFinite() }) { "non-finite body" }
+                    val joints = Array(70) { i ->
+                        Vec3(j[i * 3].toDouble(), j[i * 3 + 1].toDouble(), j[i * 3 + 2].toDouble())
+                    }
+                    out = joints to v
+                }
+            } finally {
+                tensors.forEach { try { it.close() } catch (_: Throwable) { } }
+            }
+        }
+        return out!!
+    }
+
+    private fun readFloats(tensor: OnnxTensor): FloatArray {
+        val buf = tensor.floatBuffer.duplicate()
+        val out = FloatArray(buf.remaining())
+        buf.get(out)
+        return out
+    }
+
+    private fun cropInto(
+        px: IntArray, width: Int, height: Int,
+        ix1: Int, iy1: Int, ix2: Int, iy2: Int, out: ByteArray, offset: Int
+    ) {
+        val s = 288
+        val sx = (ix2 - ix1).toDouble() / s; val sy = (iy2 - iy1).toDouble() / s
+        for (y in 0 until s) {
+            val srcY = iy1 + (y + 0.5) * sy - 0.5
+            val y0 = floor(srcY).toInt(); val fy = srcY - y0
+            for (x in 0 until s) {
+                val srcX = ix1 + (x + 0.5) * sx - 0.5
+                val x0 = floor(srcX).toInt(); val fx = srcX - x0
+                var r = 0.0; var g = 0.0; var b = 0.0
+                for (dy in 0..1) {
+                    val yy = y0 + dy
+                    if (yy < 0 || yy >= height) continue
+                    val wy = if (dy == 1) fy else 1 - fy
+                    for (dx in 0..1) {
+                        val xx = x0 + dx
+                        if (xx < 0 || xx >= width) continue
+                        val weight = wy * (if (dx == 1) fx else 1 - fx)
+                        val c = px[yy * width + xx]
+                        r += ((c shr 16) and 0xFF) * weight
+                        g += ((c shr 8) and 0xFF) * weight
+                        b += (c and 0xFF) * weight
+                    }
+                }
+                val o = offset + (y * s + x) * 3
+                out[o] = r.roundToInt().coerceIn(0, 255).toByte()
+                out[o + 1] = g.roundToInt().coerceIn(0, 255).toByte()
+                out[o + 2] = b.roundToInt().coerceIn(0, 255).toByte()
+            }
+        }
+    }
+
+    companion object {
+        // Process-wide sessions, created once and never closed while the
+        // app lives (same as the HTML page keeping its sessions loaded).
+        private val SESSIONS = HashMap<String, OrtSession>()
+
+        // Create all sessions in the background at app start so the
+        // first picked/shared image does not pay model load + creation.
+        fun prewarm(ctx: Context) {
+            val p = Pipeline(ctx.applicationContext)
+            for (m in listOf(
+                "rtmdet_nano_person.onnx",
+                "instanthmr-medium-fit2.onnx",
+                "mhr-body.onnx"
+            )) {
+                try { p.session(m) } catch (_: Throwable) { }
+            }
+        }
+
+        // Decode with EXIF rotation applied, long edge capped.
+        fun decodeCapped(bytes: ByteArray, cap: Int): Bitmap {
+            val orientation = try {
+                ExifInterface(ByteArrayInputStream(bytes))
+                    .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            } catch (_: Throwable) { ExifInterface.ORIENTATION_NORMAL }
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            if (opts.outWidth <= 0) throw IllegalArgumentException("bad image")
+            // Sample only to <=2x cap, then one filtered scale to exact
+            // HTML analysis dims round(W*scale) x round(H*scale).
+            var sample = 1
+            while (max(opts.outWidth, opts.outHeight) / (sample * 2) >= cap * 2) sample *= 2
+            val o2 = BitmapFactory.Options().apply { inSampleSize = sample }
+            var bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o2)
+                ?: throw IllegalArgumentException("bad image")
+            if (bmp.config != Bitmap.Config.ARGB_8888) bmp = bmp.copy(Bitmap.Config.ARGB_8888, false)
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> { matrix.postRotate(90f); matrix.postScale(-1f, 1f) }
+                ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.postRotate(270f); matrix.postScale(-1f, 1f) }
+            }
+            if (!matrix.isIdentity) {
+                val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+                if (rotated !== bmp) bmp.recycle()
+                bmp = rotated
+            }
+            val scale = min(1.0, cap.toDouble() / max(bmp.width, bmp.height))
+            if (scale < 1.0) {
+                val scaled = Bitmap.createScaledBitmap(
+                    bmp, max(1, (bmp.width * scale).roundToInt()),
+                    max(1, (bmp.height * scale).roundToInt()), true
+                )
+                if (scaled !== bmp) bmp.recycle()
+                bmp = scaled
+            }
+            return bmp
+        }
+    }
+}

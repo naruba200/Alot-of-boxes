@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sharing Shortcuts (Android 10+ Direct Share). This declaration alone
+     shows nothing: MainActivity must also publish a dynamic shortcut whose
+     category matches the one below (see publishShareShortcut()).
+     The mimeTypes mirror the SEND intent-filters in AndroidManifest.xml:
+     X shares a post as text/plain (post URL), galleries share image/*. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <share-target android:targetClass="com.naruba200.pose_speed_probe.MainActivity">
+        <data android:mimeType="text/plain" />
+        <data android:mimeType="text/html" />
+        <data android:mimeType="image/*" />
+        <category android:name="com.naruba200.pose_speed_probe.category.SHARE_TARGET" />
+    </share-target>
+</shortcuts>
