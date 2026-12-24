@@ -122,6 +122,17 @@ class MainActivity : Activity() {
 
     private lateinit var stage: StageView
     private var controlsHost: LinearLayout? = null
+    private var footerHost: LinearLayout? = null
+    private var footerPanel = "parts"
+    private var currentScreen = "home"
+    private val backStack = ArrayDeque<() -> Unit>()
+    private fun pushBack(action: () -> Unit) { backStack.addLast(action) }
+    private fun goBack() {
+        generation++
+        if (currentScreen == "saved" && selectMode) { selectMode=false; selectedSaved.clear(); renderSaved(); return }
+        val prev = if (backStack.isEmpty()) null else backStack.removeLast()
+        if (prev != null) prev() else if (fromShare) finish() else showHome()
+    }
     private var warningBar: View? = null
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
@@ -524,6 +535,7 @@ class MainActivity : Activity() {
 
     // ---------- Home ----------
     private fun showHome() {
+        currentScreen = "home"
         val scroll = ScrollView(this).apply { setBackgroundColor(BG) }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -543,7 +555,7 @@ class MainActivity : Activity() {
             14.5f, MUTED
         ).apply { setLineSpacing(0f, 1.55f) })
         root.addView(text(
-            "Bản 2.0.0: bộ lọc vẽ, lật ảnh, lưới tỉ lệ, kéo khớp để sửa, và lượt phân tích ảnh lật để hộp chắc hơn.",
+            "Bản 2.3.0: nhấn giữ ảnh đã lưu để sửa hoặc xóa, quay lại đúng màn hình trước, thanh công cụ dưới tối giản thành biểu tượng.",
             13f, MUTED
         ).apply {
             setLineSpacing(0f, 1.5f)
@@ -583,12 +595,12 @@ class MainActivity : Activity() {
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        row.addView(secondaryButton("Ảnh đã lưu (${savedFiles().size})") { showSaved() }.apply {
+        row.addView(secondaryButton("Ảnh đã lưu (${savedFiles().size})") { pushBack { showHome() }; showSaved() }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 .apply { leftMargin = dp(10) }
         })
         root.addView(row)
-        root.addView(secondaryButton("Cài đặt màu và nét mặc định") { showSettings() }.apply {
+        root.addView(secondaryButton("Cài đặt màu và nét mặc định") { pushBack { showHome() }; showSettings() }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(10) }
@@ -602,11 +614,12 @@ class MainActivity : Activity() {
     // by colour on the image; width and opacity are shared, matching the
     // result screen controls.
     private fun showSettings() {
+        currentScreen = "settings"
         loadDefaults()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
         }
-        root.addView(topBar("Cài đặt", { showHome() }))
+        root.addView(topBar("Cài đặt", { goBack() }))
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
@@ -817,7 +830,8 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
         }
-        root.addView(topBar("Không mở được ảnh", { goBackHome() }))
+        currentScreen = "error"
+        root.addView(topBar("Không mở được ảnh", { goBack() }))
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(24), dp(18), dp(24))
@@ -843,19 +857,14 @@ class MainActivity : Activity() {
         showContent(root)
     }
 
-    private fun goBackHome() {
-        generation++
-        if (fromShare) finish() else showHome()
-    }
+    private fun goBackHome() = goBack()
 
     @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        generation++
-        if (fromShare) finish() else showHome()
-    }
+    override fun onBackPressed() = goBack()
 
     // ---------- Processing + Result ----------
     private fun showProcessing(bmp: Bitmap?) {
+        currentScreen = "processing"
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
         }
@@ -898,6 +907,7 @@ class MainActivity : Activity() {
         } catch (e: Throwable) {
             showError("Ảnh này không đọc được. Hãy chọn ảnh khác."); return
         }
+        if (currentScreen == "home") pushBack { showHome() }
         bitmap = bmp
         rawBitmap = bmp
         filterId = Filters.NONE
@@ -954,7 +964,9 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
         }
-        val shareBtn = iconButton("↗", "Chia sẻ kết quả") { shareResult() }
+        currentScreen = "result"
+        val flipHBtn = iconButton("⇋", "Lật ảnh ngang") { flipImage(true) }
+        val flipVBtn = iconButton("⇵", "Lật ảnh dọc") { flipImage(false) }
         val saveBtn = Button(this).apply {
             text = "Lưu"; textSize = 15f; setTextColor(Color.WHITE)
             setTypeface(typeface, Typeface.BOLD); isAllCaps = false
@@ -962,7 +974,7 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(72), dp(48))
             setOnClickListener { saveResult() }
         }
-        root.addView(topBar("Ảnh tham khảo", { goBackHome() }, listOf(shareBtn, saveBtn)))
+        root.addView(topBar("Ảnh tham khảo", { goBack() }, listOf(flipHBtn, flipVBtn, saveBtn)))
 
         stage = StageView(this)
         val bmp = bitmap!!
@@ -1008,6 +1020,13 @@ class MainActivity : Activity() {
         }
         scroll.addView(controlsHost)
         root.addView(scroll)
+        footerHost = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(6), dp(14), dp(10))
+            setBackgroundColor(BG)
+        }
+        root.addView(footerHost)
         showContent(root)
         refreshControls()
     }
@@ -1018,6 +1037,29 @@ class MainActivity : Activity() {
     private fun refreshControls() {
         val host = controlsHost ?: return
         host.removeAllViews()
+        // Minimal icon footer: only the selected panel is shown above it.
+        footerHost?.let { footer ->
+            footer.removeAllViews()
+            val tabs = listOf(
+                Triple("parts", "◉", "Phần và hộp"),
+                Triple("filters", "◐", "Bộ lọc vẽ"),
+                Triple("view", "▦", "Lưới và lưu ảnh"),
+                Triple("tools", "↩", "Hoàn tác và đặt lại")
+            )
+            for ((id, glyph, desc) in tabs) {
+                footer.addView(Button(this).apply {
+                    text = glyph; textSize = 20f; isAllCaps = false
+                    setTextColor(if (footerPanel == id) TEXT else MUTED)
+                    background = bg(if (footerPanel == id) PANEL_PRESS else PANEL, 12,
+                        if (footerPanel == id) TEXT else LINE)
+                    contentDescription = desc + if (footerPanel == id) ", đang chọn" else ""
+                    layoutParams = LinearLayout.LayoutParams(dp(56), dp(52))
+                        .apply { leftMargin = dp(6); rightMargin = dp(6) }
+                    setOnClickListener { footerPanel = id; refreshControls() }
+                })
+            }
+        }
+        if (footerPanel == "parts") {
 
         // Part cards
         val cards = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -1092,6 +1134,8 @@ class MainActivity : Activity() {
         }
         host.addView(colorRow)
 
+        }
+        if (footerPanel == "filters") {
         // v2: drawing filters. One scrolling row so five chips never
         // squeeze or overflow a narrow phone.
         host.addView(text("Bộ lọc vẽ", 13f, MUTED).apply {
@@ -1129,27 +1173,21 @@ class MainActivity : Activity() {
             ).apply { setPadding(0, dp(8), 0, 0); setLineSpacing(0f, 1.45f) })
         }
 
-        // Flip + proportion grid + gallery save
+        }
+        if (footerPanel == "view") {
+        // Proportion grid + gallery save (flip lives in the top bar)
         val viewRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(12) }
         }
-        viewRow.addView(chip("Lật ngang", false) { flipImage(true) }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        viewRow.addView(chip("Lật dọc", false) { flipImage(false) }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { leftMargin = dp(8) }
-        })
         viewRow.addView(chip("Lưới tỉ lệ", gridOn) {
             gridOn = !gridOn
             stage.invalidate()
             refreshControls()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                .apply { leftMargin = dp(8) }
         })
         host.addView(viewRow)
         if (editedJoints.isNotEmpty()) {
@@ -1173,6 +1211,8 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(10) }
         })
 
+        }
+        if (footerPanel == "parts") {
         host.addView(sliderRow("Dày nét: ${PART_NAMES[selectedPart]}", 1f, 6f, partLineWidth[selectedPart],
             { String.format("%.1f", it) }) { v, done ->
             if (done) pushUndoBeforeSlider()
@@ -1230,6 +1270,8 @@ class MainActivity : Activity() {
             }
         }
 
+        }
+        if (footerPanel == "tools") {
         pose?.let { p ->
             val agreement = p.flipAgreement
             val info = when {
@@ -1284,6 +1326,7 @@ class MainActivity : Activity() {
                 .apply { leftMargin = dp(8) }
         })
         host.addView(tools)
+        }
     }
 
     // Sliders report continuously; snapshot taken at drag start is pushed on release.
@@ -1935,18 +1978,13 @@ class MainActivity : Activity() {
     }
 
     private fun renderSaved() {
+        currentScreen = "saved"
         val files = savedFiles()
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
         }
         val title = if (selectMode) "Đã chọn ${selectedSaved.size} ảnh" else "Ảnh kết quả đã lưu"
-        root.addView(topBar(title, { showHome() }, listOf(
-            iconButton("☑", "Chọn nhiều ảnh") {
-                selectMode = !selectMode
-                if (!selectMode) selectedSaved.clear()
-                renderSaved()
-            }
-        )))
+        root.addView(topBar(title, { goBack() }))
 
         if (files.isEmpty()) {
             root.addView(text(
@@ -1994,9 +2032,15 @@ class MainActivity : Activity() {
                                 else selectedSaved.add(file.name)
                                 renderSaved()
                             } else {
+                                pushBack { renderSaved() }
                                 openSaved(file)
                             }
                         }
+                        setOnLongClickListener {
+                            if (!selectMode) showSavedMenu(file, files)
+                            true
+                        }
+                        contentDescription = "Ảnh kết quả đã lưu. Nhấn để xem, nhấn giữ để sửa hoặc xóa."
                     }
                     val thumb = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply {
                         inSampleSize = 4
@@ -2021,16 +2065,6 @@ class MainActivity : Activity() {
                                 gravity = Gravity.TOP or Gravity.START
                                 leftMargin = dp(8); topMargin = dp(8)
                             }
-                        })
-                    } else {
-                        cell.addView(Button(this).apply {
-                            text = "×"; textSize = 16f; setTextColor(TEXT)
-                            background = bg(PANEL, 24, LINE); isAllCaps = false
-                            contentDescription = "Xóa ảnh kết quả này"
-                            layoutParams = FrameLayout.LayoutParams(dp(48), dp(48)).apply {
-                                gravity = Gravity.TOP or Gravity.END
-                            }
-                            setOnClickListener { confirmDelete(listOf(file)) }
                         })
                     }
                     row.addView(cell)
@@ -2065,19 +2099,52 @@ class MainActivity : Activity() {
                     .apply { leftMargin = dp(10) }
             })
             bottom.addView(row)
-        } else if (files.isNotEmpty()) {
-            bottom.addView(secondaryButton("Xóa tất cả") { confirmDelete(files) }.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-                )
-            })
         }
         bottom.addView(text(
-            "Xóa tại đây chỉ xóa ảnh kết quả trong ứng dụng. Ảnh gốc trong thư viện của bạn không bị đụng tới.",
+            if (selectMode) "Chạm để chọn thêm ảnh. Xóa chỉ xóa ảnh kết quả trong ứng dụng, ảnh gốc vẫn nguyên."
+            else "Nhấn giữ một ảnh để chỉnh sửa, chia sẻ, chọn nhiều hoặc xóa. Ảnh gốc trong thư viện của bạn không bị đụng tới.",
             12.5f, MUTED
         ).apply { setPadding(0, dp(10), 0, 0) })
         root.addView(bottom)
         showContent(root)
+    }
+
+    private fun showSavedMenu(file: File, all: List<File>) {
+        val canEdit = stateFileFor(file).exists() && sourceFileFor(file).exists()
+        val items = arrayOf(
+            if (canEdit) "✎ Chỉnh sửa hộp và khung xương" else "✎ Chỉnh sửa (ảnh cũ chưa có dữ liệu hộp)",
+            "Mở xem phóng to",
+            "Lưu vào thư viện ảnh của máy",
+            "Chia sẻ",
+            "Chọn nhiều ảnh",
+            "Xóa ảnh này",
+            "Xóa tất cả (${all.size})"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Ảnh kết quả đã lưu")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> if (canEdit) { pushBack { renderSaved() }; reopenSavedForEdit(file) }
+                        else toast("Ảnh này lưu từ bản cũ nên chưa có dữ liệu hộp để sửa lại")
+                    1 -> { pushBack { renderSaved() }; openSaved(file) }
+                    2 -> BitmapFactory.decodeFile(file.absolutePath)?.let { saveToGallery(it) }
+                    3 -> {
+                        val uri = Uri.parse(
+                            "content://com.naruba200.pose_speed_probe.fileprovider/saved/${file.name}"
+                        )
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "image/png"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        startActivity(Intent.createChooser(intent, "Chia sẻ ảnh kết quả"))
+                    }
+                    4 -> { selectMode = true; selectedSaved.add(file.name); renderSaved() }
+                    5 -> confirmDelete(listOf(file))
+                    6 -> confirmDelete(all)
+                }
+            }
+            .show()
     }
 
     private fun confirmDelete(files: List<File>) {
@@ -2102,11 +2169,12 @@ class MainActivity : Activity() {
     }
 
     private fun openSaved(file: File) {
+        currentScreen = "savedDetail"
         val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
         }
-        root.addView(topBar("Ảnh kết quả đã lưu", { renderSaved() }, listOf(
+        root.addView(topBar("Ảnh kết quả đã lưu", { goBack() }, listOf(
             iconButton("↗", "Chia sẻ kết quả") {
                 val uri = Uri.parse(
                     "content://com.naruba200.pose_speed_probe.fileprovider/saved/${file.name}"
@@ -2136,7 +2204,8 @@ class MainActivity : Activity() {
         ))
         val canEdit = stateFileFor(file).exists() && sourceFileFor(file).exists()
         if (canEdit) {
-            bottom.addView(primaryButton("Sửa lại hộp và khung xương") {
+            bottom.addView(primaryButton("✎ Sửa lại hộp và khung xương") {
+                pushBack { openSaved(file) }
                 reopenSavedForEdit(file)
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(
