@@ -77,13 +77,17 @@ class Pipeline(private val ctx: Context) {
     }
     private class Det(val box: DoubleArray, val score: Double)
 
-    fun analyze(bmp: Bitmap): PoseResult {
+    // hintBox: person box derived from user-corrected joints.
+    // InstantHMR has no joint-prompt input (image/cliff/crop/cam
+    // only), so corrected joints guide the crop the model sees;
+    // the caller then holds edited joints fixed when merging.
+    fun analyze(bmp: Bitmap, hintBox: DoubleArray? = null): PoseResult {
         val w = bmp.width; val h = bmp.height
         // Read pixels once per image; every crop reuses them instead of
         // re-copying the full bitmap inside each fit run.
         val imgPx = IntArray(w * h)
         bmp.getPixels(imgPx, 0, w, 0, 0, w, h)
-        val detections = detectAll(bmp)
+        val detections = if (hintBox != null) listOf(Det(hintBox, 0.99)) else detectAll(bmp)
         val manual = doubleArrayOf(0.08, 0.03, 0.92, 0.97)
         val cache = HashMap<String, Run>()
         fun runCached(name: String, box: DoubleArray): Run {
@@ -227,13 +231,13 @@ class Pipeline(private val ctx: Context) {
     // result stands, so the ensemble can only help or abstain.
     // Cost: roughly double analysis time. Sessions are shared, so
     // there is no extra model-load cost.
-    fun analyzeEnsemble(bmp: Bitmap): PoseResult {
-        val orig = analyze(bmp)
+    fun analyzeEnsemble(bmp: Bitmap, hintBox: DoubleArray? = null): PoseResult {
+        val orig = analyze(bmp, hintBox)
         val flipped = try {
             val m = Matrix().apply { postScale(-1f, 1f) }
             val fb = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
             try {
-                mirrorResult(analyze(fb), bmp.width)
+                mirrorResult(analyze(fb, hintBox?.let { doubleArrayOf(1-it[2],it[1],1-it[0],it[3]) }), bmp.width)
             } finally {
                 if (fb !== bmp) fb.recycle()
             }

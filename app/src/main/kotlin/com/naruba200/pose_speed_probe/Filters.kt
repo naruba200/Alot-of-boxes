@@ -31,16 +31,7 @@ object Filters {
         joints2d: Array<DoubleArray>?, personBox: DoubleArray?
     ): Bitmap = when (id) {
         GRAY -> colorMatrix(src, ColorMatrix().apply { setSaturation(0f) })
-        CONTRAST -> {
-            val c = 1.38f
-            val t = (1f - c) * 127.5f
-            colorMatrix(src, ColorMatrix(floatArrayOf(
-                c, 0f, 0f, 0f, t,
-                0f, c, 0f, 0f, t,
-                0f, 0f, c, 0f, t,
-                0f, 0f, 0f, 1f, 0f
-            )))
-        }
+        CONTRAST -> contrast(src)
         PENCIL -> pencil(src)
         BLUR_BG -> blurBackground(src, joints2d, personBox)
         else -> src
@@ -93,26 +84,124 @@ object Filters {
         return out
     }
 
-    // Classic pencil sketch: dodge the grayscale against a blurred
-    // inverted copy. Flat areas go white, edges stay as graphite.
+    // Pencil sketch v2.1: the v2 dodge alone washed out on bright
+    // cosplay photos (near-white everywhere, faint lines). Now:
+    // CLAHE-lite local contrast on gray first, dodge-blur for tone,
+    // Sobel edges multiplied back as graphite, gamma to deepen
+    // lines, warm paper tint. Lines stay dark, flat areas paper.
     private fun pencil(src: Bitmap): Bitmap {
         val w = src.width; val h = src.height
         val px = IntArray(w * h)
         src.getPixels(px, 0, w, 0, 0, w, h)
-        val gray = grayOf(px)
+        val gray = clahe(grayOf(px), w, h, clip = 1.8f, blend = 0.5f)
         val inverted = FloatArray(px.size) { 255f - gray[it] }
-        val radius = max(4, min(w, h) / 90)
+        val radius = max(3, min(w, h) / 140)
         var blurred = boxBlur(inverted, w, h, radius)
         blurred = boxBlur(blurred, w, h, radius)
+        val edge = sobel(gray, w, h)
         val outPx = IntArray(px.size)
         for (i in px.indices) {
             val denom = 255f - blurred[i]
             var v = if (denom <= 1f) 255f else gray[i] * 255f / denom
-            // Slight paper tone and graphite floor so the sketch does
-            // not blow out to pure white on bright photos.
-            v = (v * 0.96f + 6f).coerceIn(24f, 250f)
+            // Tone from dodge, capped so mid-tones keep shading.
+            v = 255f - (255f - v.coerceIn(0f, 255f)) * 1.28f
+            // Graphite edges.
+            v *= (1f - (edge[i] / 255f).coerceIn(0f, 1f) * 0.58f)
+            // Gamma deepen + paper floor/ceiling.
+            v = 255f * (v.coerceIn(0f, 255f) / 255f).pow(1.16f)
+            v = v.coerceIn(18f, 248f)
             val g = v.roundToInt()
-            outPx[i] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+            val r = min(255, (g * 1.03f).roundToInt())
+            val b = (g * 0.94f).roundToInt()
+            outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        return Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun sobel(gray: FloatArray, w: Int, h: Int): FloatArray {
+        val out = FloatArray(gray.size)
+        fun at(x: Int, y: Int) = gray[y.coerceIn(0, h - 1) * w + x.coerceIn(0, w - 1)]
+        for (y in 0 until h) for (x in 0 until w) {
+            val gx = -at(x-1,y-1) - 2*at(x-1,y) - at(x-1,y+1) +
+                at(x+1,y-1) + 2*at(x+1,y) + at(x+1,y+1)
+            val gy = -at(x-1,y-1) - 2*at(x,y-1) - at(x+1,y-1) +
+                at(x-1,y+1) + 2*at(x,y+1) + at(x+1,y+1)
+            out[y * w + x] = (hypot(gx, gy) * 0.55f).coerceIn(0f, 255f)
+        }
+        return out
+    }
+
+    // CLAHE-lite: 8x8 tiles, clipped histogram equalization,
+    // bilinear blend between tile LUTs, mixed with original.
+    private fun clahe(gray: FloatArray, w: Int, h: Int, clip: Float, blend: Float): FloatArray {
+        val tiles = 8
+        val tw = max(1, w / tiles); val th = max(1, h / tiles)
+        val luts = Array(tiles * tiles) { FloatArray(256) }
+        for (ty in 0 until tiles) for (tx in 0 until tiles) {
+            val hist = FloatArray(256)
+            val x0 = tx * tw; val y0 = ty * th
+            val x1 = if (tx == tiles - 1) w else x0 + tw
+            val y1 = if (ty == tiles - 1) h else y0 + th
+            var n = 0
+            for (y in y0 until y1) for (x in x0 until x1) {
+                hist[gray[y * w + x].roundToInt().coerceIn(0, 255)]++; n++
+            }
+            val limit = clip * n / 256f
+            var excess = 0f
+            for (i in 0..255) if (hist[i] > limit) { excess += hist[i] - limit; hist[i] = limit }
+            val add = excess / 256f
+            var cdf = 0f
+            val lut = luts[ty * tiles + tx]
+            for (i in 0..255) { cdf += hist[i] + add; lut[i] = 255f * cdf / max(n, 1) }
+        }
+        val out = FloatArray(gray.size)
+        for (y in 0 until h) for (x in 0 until w) {
+            val fx = (x.toFloat() / tw - 0.5f).coerceIn(0f, tiles - 1.001f)
+            val fy = (y.toFloat() / th - 0.5f).coerceIn(0f, tiles - 1.001f)
+            val tx = fx.toInt(); val ty = fy.toInt()
+            val ax = fx - tx; val ay = fy - ty
+            val v = gray[y * w + x].roundToInt().coerceIn(0, 255)
+            val tx1 = min(tx + 1, tiles - 1); val ty1 = min(ty + 1, tiles - 1)
+            val eq = (luts[ty*tiles+tx][v] * (1-ax) + luts[ty*tiles+tx1][v] * ax) * (1-ay) +
+                (luts[ty1*tiles+tx][v] * (1-ax) + luts[ty1*tiles+tx1][v] * ax) * ay
+            out[y * w + x] = gray[y * w + x] * (1 - blend) + eq * blend
+        }
+        return out
+    }
+
+    // Strong contrast v2.1: CLAHE on luma (local detail), strong
+    // S-curve (deep shadows, bright highlights), saturation lift.
+    // v2 was a mild 1.38 linear scale that mostly darkened.
+    private fun contrast(src: Bitmap): Bitmap {
+        val w = src.width; val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val luma = clahe(grayOf(px), w, h, clip = 2.0f, blend = 0.55f)
+        fun scurve(v: Float): Float {
+            val x = (v / 255f).coerceIn(0f, 1f)
+            val s = x * x * (3f - 2f * x)          // smoothstep
+            val strong = x + (s - x) * 0.85f        // overshoot S
+            return (strong.coerceIn(0f, 1f)).pow(0.94f) * 255f
+        }
+        val outPx = IntArray(px.size)
+        for (i in px.indices) {
+            val c = px[i]
+            val r0 = ((c shr 16) and 0xFF).toFloat()
+            val g0 = ((c shr 8) and 0xFF).toFloat()
+            val b0 = (c and 0xFF).toFloat()
+            val oldL = 0.299f * r0 + 0.587f * g0 + 0.114f * b0
+            val newL = scurve(luma[i])
+            // Scale colour by luma ratio (keeps hue), then saturate.
+            val ratio = if (oldL > 1f) newL / oldL else 1f
+            var r = r0 * ratio; var g = g0 * ratio; var b = b0 * ratio
+            val avg = (r + g + b) / 3f
+            r = avg + (r - avg) * 1.26f
+            g = avg + (g - avg) * 1.26f
+            b = avg + (b - avg) * 1.26f
+            outPx[i] = (0xFF shl 24) or
+                (r.roundToInt().coerceIn(0,255) shl 16) or
+                (g.roundToInt().coerceIn(0,255) shl 8) or
+                b.roundToInt().coerceIn(0,255)
         }
         return Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888)
     }

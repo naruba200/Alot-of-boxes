@@ -115,6 +115,7 @@ class MainActivity : Activity() {
     private val partLineWidth = floatArrayOf(2.5f,2.5f,2.5f)
     private val partAlpha = floatArrayOf(1f,1f,1f)
     private var warningText: String? = null
+    private val editedJoints = mutableSetOf<Int>()
 
     private val undoStack = ArrayDeque<Snapshot>()
     private val redoStack = ArrayDeque<Snapshot>()
@@ -904,7 +905,7 @@ class MainActivity : Activity() {
         flipParityH = false; flipParityV = false
         editingSavedFile = null
         loadDefaults()
-        pose = null; boxes[0] = null; boxes[1] = null
+        pose = null; boxes[0] = null; boxes[1] = null; editedJoints.clear()
         undoStack.clear(); redoStack.clear()
         showProcessing(bmp)
         val gen = ++generation
@@ -1151,6 +1152,19 @@ class MainActivity : Activity() {
                 .apply { leftMargin = dp(8) }
         })
         host.addView(viewRow)
+        if (editedJoints.isNotEmpty()) {
+            host.addView(secondaryButton("Tạo lại hộp bằng mô hình (giữ khớp đã sửa)") {
+                regenerateFromEditedJoints()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
+            })
+            host.addView(text(
+                "Mô hình không nhận khớp làm đầu vào trực tiếp. Khớp đã sửa sẽ dẫn vùng cắt người và được giữ cố định khi gộp kết quả mới.",
+                12.5f, MUTED
+            ).apply { setPadding(0, dp(8), 0, 0); setLineSpacing(0f, 1.45f) })
+        }
         host.addView(secondaryButton("Lưu vào thư viện ảnh của máy") {
             renderResult()?.let { saveToGallery(it) }
         }.apply {
@@ -1463,6 +1477,7 @@ class MainActivity : Activity() {
     // the finger, the 3D joint slides in its own depth plane, then
     // the boxes are re-derived from the corrected skeleton.
     private fun moveJoint(index: Int, imgX: Float, imgY: Float) {
+        editedJoints.add(index)
         val bmp = rawBitmap ?: return
         val p = pose ?: return
         p.joints2d[index][0] = imgX.toDouble()
@@ -1481,6 +1496,81 @@ class MainActivity : Activity() {
             updated, p.vertices, p.camTrans, p.flipAgreement, p.flipMerged
         )
         recomputeBoxesFromJoints()
+    }
+
+
+    // Rerun the model guided by hand-corrected joints. Honest
+    // mechanism: InstantHMR inputs are image/cliff/crop/cam, there
+    // is no joint prompt. So corrected joints (1) define the person
+    // crop the model sees, replacing the detector box, and (2) are
+    // held fixed afterwards: edited joints keep the user's exact
+    // position, boxes are re-derived from the merged skeleton.
+    private fun regenerateFromEditedJoints() {
+        val bmp = rawBitmap ?: return
+        val p = pose ?: return
+        if (editedJoints.isEmpty()) return
+        val edited = editedJoints.toSet()
+        val fixed2d = edited.associateWith { p.joints2d[it].copyOf() }
+        // Person crop from all corrected-skeleton joints, expanded.
+        var x1 = Double.MAX_VALUE; var y1 = Double.MAX_VALUE
+        var x2 = -Double.MAX_VALUE; var y2 = -Double.MAX_VALUE
+        for (j in p.joints2d) {
+            x1 = min(x1, j[0]); y1 = min(y1, j[1])
+            x2 = max(x2, j[0]); y2 = max(y2, j[1])
+        }
+        val mx = (x2 - x1) * 0.14; val my = (y2 - y1) * 0.08
+        val hint = doubleArrayOf(
+            ((x1 - mx) / bmp.width).coerceIn(0.0, 0.95),
+            ((y1 - my) / bmp.height).coerceIn(0.0, 0.95),
+            ((x2 + mx) / bmp.width).coerceIn(0.05, 1.0),
+            ((y2 + my) / bmp.height).coerceIn(0.05, 1.0)
+        )
+        pushUndo()
+        showProcessing(bmp)
+        val gen = ++generation
+        executor.execute {
+            try {
+                val result = Pipeline(this).analyzeEnsemble(bmp, hint)
+                runOnUiThread {
+                    if (gen != generation) return@runOnUiThread
+                    // Hold edited joints fixed, slide their 3D twins
+                    // in-plane like moveJoint does, re-derive boxes.
+                    for ((idx, xy) in fixed2d) {
+                        result.joints2d[idx][0] = xy[0]
+                        result.joints2d[idx][1] = xy[1]
+                        val focal = 1.05 * hypot(bmp.width.toDouble(), bmp.height.toDouble())
+                        val camZ = max(result.joints3d[idx].z + result.camTrans.z, 0.05)
+                        val camX = (xy[0] - bmp.width / 2.0) * camZ / focal
+                        val camY = (xy[1] - bmp.height / 2.0) * camZ / focal
+                        result.joints3d[idx] = Vec3(
+                            camX - result.camTrans.x,
+                            camY - result.camTrans.y,
+                            result.joints3d[idx].z
+                        )
+                    }
+                    pose = result
+                    val (rib, pelvis) = Boxes.derive(
+                        result.joints3d, result.vertices, result.camTrans,
+                        result.joints2d, result.personBox, bmp.width, bmp.height
+                    )
+                    Boxes.applyAutoImprove(rib, rib.uncertainty, bmp.width, bmp.height)
+                    Boxes.applyAutoImprove(pelvis, pelvis.uncertainty, bmp.width, bmp.height)
+                    boxes[0] = editable(rib); boxes[1] = editable(pelvis)
+                    autoBoxes[0] = boxes[0]?.copy(); autoBoxes[1] = boxes[1]?.copy()
+                    editedJoints.clear()
+                    applyFilter()
+                    showResult()
+                    toast("Đã tạo lại hộp, khớp bạn sửa được giữ nguyên")
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    if (gen == generation) {
+                        showResult()
+                        toast("Tạo lại không thành công, giữ kết quả cũ")
+                    }
+                }
+            }
+        }
     }
 
     // ---------- Rendering / save / share ----------
