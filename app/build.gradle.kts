@@ -16,8 +16,8 @@ android {
         applicationId = "com.naruba200.pose_speed_probe"
         minSdk = 26
         targetSdk = 36
-        versionCode = 31
-        versionName = "2.1.0"
+        versionCode = 32
+        versionName = "2.2.0"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 

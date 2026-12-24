@@ -14,14 +14,33 @@ import kotlin.math.*
 object Filters {
     const val NONE = "goc"
     const val GRAY = "den-trang"
+    const val GRAY_DEEP = "den-trang-dam-bong"
+    const val GRAY_LIGHT = "den-trang-nhat"
+    const val VALUE3 = "3-muc-sang-toi"
+    const val VALUE5 = "5-muc-sang-toi"
     const val PENCIL = "phac-chi"
+    const val PENCIL_BOLD = "phac-chi-net-dam"
+    const val PENCIL_LIGHT = "phac-chi-net-nhe"
+    const val OUTLINE = "chi-net-vien"
+    const val CHARCOAL = "phac-chi-than-dam"
     const val CONTRAST = "tuong-phan"
     const val BLUR_BG = "mo-nen"
 
+    // Grouped in reading order: plain, grayscale family, pencil
+    // family, then colour filters. Labels name the visible effect
+    // so a chip is understandable without trying it first.
     val NAMES = listOf(
         NONE to "Ảnh gốc",
         GRAY to "Đen trắng",
+        GRAY_DEEP to "Đậm bóng",
+        GRAY_LIGHT to "Đen trắng nhạt",
+        VALUE3 to "3 mức sáng tối",
+        VALUE5 to "5 mức sáng tối",
         PENCIL to "Phác chì",
+        PENCIL_BOLD to "Chì nét đậm",
+        PENCIL_LIGHT to "Chì nét nhẹ",
+        OUTLINE to "Chỉ nét viền",
+        CHARCOAL to "Chì than đậm",
         CONTRAST to "Tương phản",
         BLUR_BG to "Mờ nền"
     )
@@ -31,10 +50,94 @@ object Filters {
         joints2d: Array<DoubleArray>?, personBox: DoubleArray?
     ): Bitmap = when (id) {
         GRAY -> colorMatrix(src, ColorMatrix().apply { setSaturation(0f) })
+        GRAY_DEEP -> grayDeep(src)
+        GRAY_LIGHT -> grayLight(src)
+        VALUE3 -> valueLevels(src, 3)
+        VALUE5 -> valueLevels(src, 5)
         CONTRAST -> contrast(src)
         PENCIL -> pencil(src)
+        PENCIL_BOLD -> pencil(src, edgeStrength = 0.88f, tone = 1.58f, gamma = 1.32f)
+        PENCIL_LIGHT -> pencil(
+            src, edgeStrength = 0.34f, tone = 0.62f, gamma = 0.92f,
+            claheBlend = 0.3f, floor = 90f
+        )
+        OUTLINE -> outline(src)
+        CHARCOAL -> pencil(
+            src, edgeStrength = 0.72f, tone = 1.95f, gamma = 1.48f,
+            claheBlend = 0.65f, floor = 8f, charcoal = true
+        )
         BLUR_BG -> blurBackground(src, joints2d, personBox)
         else -> src
+    }
+
+    private fun grayBitmap(src: Bitmap, map: (Float) -> Float): Bitmap {
+        val w = src.width; val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val gray = grayOf(px)
+        val outPx = IntArray(px.size)
+        for (i in px.indices) {
+            val g = map(gray[i]).roundToInt().coerceIn(0, 255)
+            outPx[i] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+        }
+        return Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    // Deep shadows, light highlights: local contrast first, then a
+    // strong S-curve pushes darks down and brights up.
+    private fun grayDeep(src: Bitmap): Bitmap {
+        val w = src.width; val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val gray = clahe(grayOf(px), w, h, clip = 2.0f, blend = 0.45f)
+        val outPx = IntArray(px.size)
+        for (i in px.indices) {
+            val x = (gray[i] / 255f).coerceIn(0f, 1f)
+            val s = x * x * (3f - 2f * x)
+            val v = (x + (s - x) * 0.9f).coerceIn(0f, 1f).pow(1.08f) * 255f
+            val g = v.roundToInt().coerceIn(0, 255)
+            outPx[i] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+        }
+        return Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    // Light overall: values compressed into the bright range so
+    // pencil lines drawn over it stay readable.
+    private fun grayLight(src: Bitmap): Bitmap =
+        grayBitmap(src) { v -> 255f - (255f - v) * 0.42f }
+
+    // Value study: posterize to 3 or 5 flat levels. Mild local
+    // contrast first so shadow shapes separate before flattening.
+    private fun valueLevels(src: Bitmap, levels: Int): Bitmap {
+        val w = src.width; val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val gray = clahe(grayOf(px), w, h, clip = 1.8f, blend = 0.35f)
+        val outPx = IntArray(px.size)
+        for (i in px.indices) {
+            val step = (gray[i] / 255f * levels).toInt().coerceIn(0, levels - 1)
+            val g = (step * 255f / (levels - 1) * 0.86f + 18f).roundToInt()
+            outPx[i] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+        }
+        return Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    // Outline only: Sobel edges on white paper, no shading. Edge
+    // map is lightly blurred so lines read at phone size, then
+    // soft-thresholded to drop photo noise.
+    private fun outline(src: Bitmap): Bitmap {
+        val w = src.width; val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val gray = clahe(grayOf(px), w, h, clip = 1.8f, blend = 0.4f)
+        val edge = boxBlur(sobel(gray, w, h), w, h, 1)
+        val outPx = IntArray(px.size)
+        for (i in px.indices) {
+            val e = ((edge[i] - 14f) / 120f).coerceIn(0f, 1f)
+            val g = (252f - e.pow(0.7f) * 225f).roundToInt().coerceIn(0, 255)
+            outPx[i] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+        }
+        return Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888)
     }
 
     private fun colorMatrix(src: Bitmap, matrix: ColorMatrix): Bitmap {
@@ -89,11 +192,22 @@ object Filters {
     // CLAHE-lite local contrast on gray first, dodge-blur for tone,
     // Sobel edges multiplied back as graphite, gamma to deepen
     // lines, warm paper tint. Lines stay dark, flat areas paper.
-    private fun pencil(src: Bitmap): Bitmap {
+    // One pencil engine, four strengths: default (v2.1 values),
+    // bold lines, light lines, and charcoal (extra shadow crush
+    // plus neutral-cool tint instead of warm paper).
+    private fun pencil(
+        src: Bitmap,
+        edgeStrength: Float = 0.58f,
+        tone: Float = 1.28f,
+        gamma: Float = 1.16f,
+        claheBlend: Float = 0.5f,
+        floor: Float = 18f,
+        charcoal: Boolean = false
+    ): Bitmap {
         val w = src.width; val h = src.height
         val px = IntArray(w * h)
         src.getPixels(px, 0, w, 0, 0, w, h)
-        val gray = clahe(grayOf(px), w, h, clip = 1.8f, blend = 0.5f)
+        val gray = clahe(grayOf(px), w, h, clip = 1.8f, blend = claheBlend)
         val inverted = FloatArray(px.size) { 255f - gray[it] }
         val radius = max(3, min(w, h) / 140)
         var blurred = boxBlur(inverted, w, h, radius)
@@ -104,15 +218,21 @@ object Filters {
             val denom = 255f - blurred[i]
             var v = if (denom <= 1f) 255f else gray[i] * 255f / denom
             // Tone from dodge, capped so mid-tones keep shading.
-            v = 255f - (255f - v.coerceIn(0f, 255f)) * 1.28f
+            v = 255f - (255f - v.coerceIn(0f, 255f)) * tone
             // Graphite edges.
-            v *= (1f - (edge[i] / 255f).coerceIn(0f, 1f) * 0.58f)
+            v *= (1f - (edge[i] / 255f).coerceIn(0f, 1f) * edgeStrength)
+            if (charcoal) {
+                // Crush shadows harder than highlights, charcoal-style.
+                val shadow = (1f - gray[i] / 255f).coerceIn(0f, 1f)
+                v *= (1f - shadow * shadow * 0.38f)
+            }
             // Gamma deepen + paper floor/ceiling.
-            v = 255f * (v.coerceIn(0f, 255f) / 255f).pow(1.16f)
-            v = v.coerceIn(18f, 248f)
+            v = 255f * (v.coerceIn(0f, 255f) / 255f).pow(gamma)
+            v = v.coerceIn(floor, 248f)
             val g = v.roundToInt()
-            val r = min(255, (g * 1.03f).roundToInt())
-            val b = (g * 0.94f).roundToInt()
+            val r = if (charcoal) g else min(255, (g * 1.03f).roundToInt())
+            val b = if (charcoal) min(255, (g * 1.02f).roundToInt())
+                else (g * 0.94f).roundToInt()
             outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
         }
         return Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888)
