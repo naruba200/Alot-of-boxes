@@ -64,8 +64,35 @@ class PoseResult(
     val runCount: Int = 1,
     val stability: Double? = null,
     val unstable: Boolean = false,
-    val guardUsed: Boolean = false
+    val guardUsed: Boolean = false,
+    // Retained so a dragged joint can recompute the boxes in v2:
+    // body-local joints/vertices plus camera translation, all from the
+    // same run that produced the skeleton (or the ensemble average).
+    val joints3d: Array<Vec3> = Array(70) { Vec3(0.0, 0.0, 0.0) },
+    val vertices: FloatArray = FloatArray(0),
+    val camTrans: Vec3 = Vec3(0.0, 0.0, 0.0),
+    // Flipped-image ensemble (v2): RMS core-joint disagreement between
+    // the normal and mirrored runs, as a fraction of the short side.
+    // Null when the flipped run was not attempted or failed outright.
+    val flipAgreement: Double? = null,
+    val flipMerged: Boolean = false
 )
+
+// MHR70 left/right joint pairs (HTML_PIPELINE_SPEC section 3). A
+// horizontally flipped image swaps anatomical sides, so mirroring a
+// result back must swap these labels as well as mirror coordinates.
+// Right hand is 21..41, left hand 42..62, same finger order.
+val MIRROR_JOINT_PAIRS: Array<IntArray> = run {
+    val pairs = mutableListOf(
+        intArrayOf(1, 2), intArrayOf(3, 4), intArrayOf(5, 6),
+        intArrayOf(7, 8), intArrayOf(9, 10), intArrayOf(11, 12),
+        intArrayOf(13, 14), intArrayOf(15, 18), intArrayOf(16, 19),
+        intArrayOf(17, 20), intArrayOf(63, 64), intArrayOf(65, 66),
+        intArrayOf(67, 68)
+    )
+    for (i in 21..41) pairs.add(intArrayOf(i, i + 21))
+    pairs.toTypedArray()
+}
 
 object Boxes {
     val SKELETON_EDGES = arrayOf(

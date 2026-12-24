@@ -2,13 +2,16 @@ package com.naruba200.pose_speed_probe
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Path
@@ -20,6 +23,8 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -28,6 +33,7 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -41,9 +47,11 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.*
 
-// Hộp Dựng Hình v1: pure Kotlin, design from chosen demo-ui.html.
+// Hộp Dựng Hình v2: pure Kotlin, design from chosen demo-ui.html.
 // ENERGY 2 / RHYTHM 1 / MOTION 1: charcoal studio, red pencil accent,
 // blue construction boxes. One focal point per screen (the image).
 class MainActivity : Activity() {
@@ -66,6 +74,11 @@ class MainActivity : Activity() {
             Color.parseColor("#C792EA"), Color.parseColor("#F2EFE9")
         )
         val PART_NAMES = arrayOf("Khung xương", "Hộp ngực", "Hộp chậu")
+        // Joints the user can drag by hand (v2). Fingers and toes are
+        // excluded: they crowd together and do not move the boxes.
+        val CORE_JOINTS = intArrayOf(
+            0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 41, 62, 67, 68, 69
+        )
         val FACTORY_COLORS = intArrayOf(Color.parseColor("#E8E3D8"), BLUE, BLUE)
         const val FACTORY_LINE_WIDTH = 2.5f
         const val FACTORY_ALPHA = 1f
@@ -80,8 +93,17 @@ class MainActivity : Activity() {
     private var generation = 0
     private var fromShare = false
 
-    // Result state
+    // Result state. bitmap is what is shown/exported (filter applied);
+    // rawBitmap is the same orientation without the filter, so filter
+    // changes and state saving always start from clean pixels.
     private var bitmap: Bitmap? = null
+    private var rawBitmap: Bitmap? = null
+    private var filterId = Filters.NONE
+    private var gridOn = false
+    private var flipParityH = false
+    private var flipParityV = false
+    private var editingSavedFile: File? = null
+    private var pendingGalleryBitmap: Bitmap? = null
     private var pose: PoseResult? = null
     private val boxes = arrayOfNulls<EditableBox>(2) // rib, pelvis
     private val autoBoxes = arrayOfNulls<EditableBox>(2)
@@ -134,6 +156,38 @@ class MainActivity : Activity() {
             b.yawDeg = yawDeg; b.pitchDeg = pitchDeg; b.leanDeg = leanDeg
             b.widthScale = widthScale; b.lengthScale = lengthScale
             b.shiftPxX = shiftPxX; b.shiftPxY = shiftPxY
+            b.recompute()
+            return b
+        }
+
+        // Mirror this box with the image. Corner indices are remapped
+        // so the frame keeps anterior = down x lateral, and the edit
+        // angles take the sign pattern that reproduces the mirrored
+        // projection exactly (verified numerically): horizontal flip
+        // yaw/lean negate, pitch keeps; vertical flip yaw/pitch
+        // negate, lean keeps.
+        fun flipped(horizontal: Boolean): EditableBox {
+            val remap = if (horizontal) intArrayOf(1, 0, 3, 2, 5, 4, 7, 6)
+                else intArrayOf(2, 3, 0, 1, 6, 7, 4, 5)
+            fun m(v: Vec3) = if (horizontal) Vec3(-v.x, v.y, v.z)
+                else Vec3(v.x, -v.y, v.z)
+            val corners = Array(8) { m(baseCornersCam[remap[it]]) }
+            val axes = if (horizontal) Frame(
+                Vec3(baseAxes.lateral.x, -baseAxes.lateral.y, -baseAxes.lateral.z),
+                m(baseAxes.down), m(baseAxes.anterior)
+            ) else Frame(
+                m(baseAxes.lateral), m(baseAxes.down),
+                Vec3(-baseAxes.anterior.x, baseAxes.anterior.y, -baseAxes.anterior.z)
+            )
+            val b = EditableBox(corners, axes, focal, cx, cy)
+            if (horizontal) {
+                b.yawDeg = -yawDeg; b.pitchDeg = pitchDeg; b.leanDeg = -leanDeg
+                b.shiftPxX = -shiftPxX; b.shiftPxY = shiftPxY
+            } else {
+                b.yawDeg = -yawDeg; b.pitchDeg = -pitchDeg; b.leanDeg = leanDeg
+                b.shiftPxX = shiftPxX; b.shiftPxY = -shiftPxY
+            }
+            b.widthScale = widthScale; b.lengthScale = lengthScale
             b.recompute()
             return b
         }
@@ -191,24 +245,50 @@ class MainActivity : Activity() {
 
     private class Snapshot(
         val boxes: Array<EditableBox?>,
+        val autoBoxes: Array<EditableBox?>,
         val visible: BooleanArray,
         val colors: IntArray,
         val lineWidth: Float,
         val alpha: Float,
         val partWidths: FloatArray,
-        val partAlphas: FloatArray
+        val partAlphas: FloatArray,
+        val joints2d: Array<DoubleArray>?,
+        val joints3d: Array<Vec3>?
     )
 
     private fun snapshot() = Snapshot(
         arrayOf(boxes[0]?.copy(), boxes[1]?.copy()),
-        partVisible.copyOf(), partColor.copyOf(), lineWidth, overlayAlpha, partLineWidth.copyOf(), partAlpha.copyOf()
+        arrayOf(autoBoxes[0]?.copy(), autoBoxes[1]?.copy()),
+        partVisible.copyOf(), partColor.copyOf(), lineWidth, overlayAlpha,
+        partLineWidth.copyOf(), partAlpha.copyOf(),
+        pose?.joints2d?.map { it.copyOf() }?.toTypedArray(),
+        pose?.joints3d?.copyOf()
     )
 
     private fun restore(s: Snapshot) {
         boxes[0] = s.boxes[0]?.copy(); boxes[1] = s.boxes[1]?.copy()
+        autoBoxes[0] = s.autoBoxes[0]?.copy(); autoBoxes[1] = s.autoBoxes[1]?.copy()
         s.visible.copyInto(partVisible); s.colors.copyInto(partColor)
         lineWidth = s.lineWidth; overlayAlpha = s.alpha
         s.partWidths.copyInto(partLineWidth); s.partAlphas.copyInto(partAlpha)
+        val p = pose
+        if (p != null && s.joints2d != null && s.joints3d != null) {
+            for (i in 0 until 70) {
+                p.joints2d[i][0] = s.joints2d[i][0]
+                p.joints2d[i][1] = s.joints2d[i][1]
+                // joints3d is a val array of immutable Vec3: replace
+                // entries through a fresh PoseResult would lose the
+                // boxes, so mutate via reflection-free copy below.
+            }
+            pose = PoseResult(
+                p.joints2d, p.rib, p.pelvis, p.personBox, p.score,
+                p.runCount, p.stability, p.unstable, p.guardUsed,
+                s.joints3d.copyOf(), p.vertices, p.camTrans,
+                p.flipAgreement, p.flipMerged
+            )
+            // A filter that depends on the skeleton follows the joints.
+            if (filterId == Filters.BLUR_BG) applyFilter()
+        }
         stage.invalidate(); refreshControls()
     }
 
@@ -394,6 +474,21 @@ class MainActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
+    // Selectable chip for filters and toggles. 48dp tall so the tap
+    // target stays thumb-sized even in a scrolling row.
+    private fun chip(label: String, selected: Boolean, onClick: () -> Unit) =
+        Button(this).apply {
+            text = label; textSize = 13.5f; isAllCaps = false
+            setTextColor(if (selected) TEXT else MUTED)
+            if (selected) setTypeface(typeface, Typeface.BOLD)
+            background = bg(if (selected) PANEL_PRESS else PANEL, 12,
+                if (selected) TEXT else LINE)
+            minHeight = dp(48)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            contentDescription = label + if (selected) ", đang chọn" else ""
+            setOnClickListener { onClick() }
+        }
+
     private fun iconButton(label: String, desc: String, onClick: () -> Unit) = Button(this).apply {
         text = label; textSize = 18f; setTextColor(TEXT)
         background = bg(PANEL, 11, LINE); isAllCaps = false
@@ -433,8 +528,11 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(26), dp(18), dp(26))
         }
-        root.addView(LogoView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(54), dp(54))
+        root.addView(CoverView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(168)
+            )
+            contentDescription = "Hộp lồng ngực và hộp xương chậu vẽ trên lưới tỉ lệ"
         })
         root.addView(text("Hộp Dựng Hình", 27f, TEXT, true).apply {
             setPadding(0, dp(16), 0, dp(8))
@@ -443,6 +541,15 @@ class MainActivity : Activity() {
             "Chọn một ảnh người, ứng dụng gắn khung xương cùng hộp lồng ngực và hộp xương chậu để bạn nhìn rõ cấu trúc thân.",
             14.5f, MUTED
         ).apply { setLineSpacing(0f, 1.55f) })
+        root.addView(text(
+            "Bản 2.0.0: bộ lọc vẽ, lật ảnh, lưới tỉ lệ, kéo khớp để sửa, và lượt phân tích ảnh lật để hộp chắc hơn.",
+            13f, MUTED
+        ).apply {
+            setLineSpacing(0f, 1.5f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        })
         root.addView(primaryButton("Chọn ảnh") { pickImage() }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -773,7 +880,7 @@ class MainActivity : Activity() {
             indeterminateTintList = android.content.res.ColorStateList.valueOf(RED)
             layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
         })
-        overlay.addView(text("Đang tìm khung xương và hộp…", 14.5f, TEXT).apply {
+        overlay.addView(text("Đang tìm khung xương và hộp, gồm lượt ảnh lật để đối chiếu…", 14.5f, TEXT).apply {
             setPadding(0, dp(14), 0, dp(14))
         })
         overlay.addView(secondaryButton("Hủy") { goBackHome() })
@@ -791,6 +898,11 @@ class MainActivity : Activity() {
             showError("Ảnh này không đọc được. Hãy chọn ảnh khác."); return
         }
         bitmap = bmp
+        rawBitmap = bmp
+        filterId = Filters.NONE
+        gridOn = false
+        flipParityH = false; flipParityV = false
+        editingSavedFile = null
         loadDefaults()
         pose = null; boxes[0] = null; boxes[1] = null
         undoStack.clear(); redoStack.clear()
@@ -798,7 +910,7 @@ class MainActivity : Activity() {
         val gen = ++generation
         executor.execute {
             try {
-                val result = Pipeline(this).analyze(bmp)
+                val result = Pipeline(this).analyzeEnsemble(bmp)
                 runOnUiThread {
                     if (gen != generation) return@runOnUiThread
                     pose = result
@@ -979,6 +1091,74 @@ class MainActivity : Activity() {
         }
         host.addView(colorRow)
 
+        // v2: drawing filters. One scrolling row so five chips never
+        // squeeze or overflow a narrow phone.
+        host.addView(text("Bộ lọc vẽ", 13f, MUTED).apply {
+            setPadding(0, dp(16), 0, dp(8))
+        })
+        val filterScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val filterRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        for ((id, label) in Filters.NAMES) {
+            filterRow.addView(chip(label, filterId == id) {
+                if (filterId != id) {
+                    filterId = id
+                    applyFilter()
+                    stage.invalidate()
+                    refreshControls()
+                }
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(8) }
+            })
+        }
+        filterScroll.addView(filterRow)
+        host.addView(filterScroll)
+        if (filterId == Filters.BLUR_BG) {
+            host.addView(text(
+                "Mờ nền giữ vùng quanh khung xương rõ nét. Tóc và quần áo rộng xa khung xương có thể mờ theo nền.",
+                12.5f, MUTED
+            ).apply { setPadding(0, dp(8), 0, 0); setLineSpacing(0f, 1.45f) })
+        }
+
+        // Flip + proportion grid + gallery save
+        val viewRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+        viewRow.addView(chip("Lật ngang", false) { flipImage(true) }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        viewRow.addView(chip("Lật dọc", false) { flipImage(false) }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { leftMargin = dp(8) }
+        })
+        viewRow.addView(chip("Lưới tỉ lệ", gridOn) {
+            gridOn = !gridOn
+            stage.invalidate()
+            refreshControls()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { leftMargin = dp(8) }
+        })
+        host.addView(viewRow)
+        host.addView(secondaryButton("Lưu vào thư viện ảnh của máy") {
+            renderResult()?.let { saveToGallery(it) }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        })
+
         host.addView(sliderRow("Dày nét: ${PART_NAMES[selectedPart]}", 1f, 6f, partLineWidth[selectedPart],
             { String.format("%.1f", it) }) { v, done ->
             if (done) pushUndoBeforeSlider()
@@ -993,7 +1173,7 @@ class MainActivity : Activity() {
         val selName = PART_NAMES[selectedPart]
         host.addView(text(
             if (selectedPart == 0)
-                "Đang chọn: Khung xương. Chọn hộp ngực hoặc hộp chậu để chỉnh kích cỡ và góc."
+                "Đang chọn: Khung xương. Kéo một khớp tròn để sửa vị trí, hai hộp sẽ tính lại theo khớp mới. Chọn hộp ngực hoặc hộp chậu để chỉnh kích cỡ và góc."
             else
                 "Đang chỉnh: $selName: kéo hộp để di chuyển, kéo góc trắng để đổi kích cỡ, nút ↻ Xoay ở trên để xoay ngang, nút ↕ Ngửa ở bên phải để ngửa hộp.",
             13f, MUTED
@@ -1034,6 +1214,20 @@ class MainActivity : Activity() {
                     box.leanDeg = v.toDouble(); box.recompute(); stage.invalidate()
                 })
             }
+        }
+
+        pose?.let { p ->
+            val agreement = p.flipAgreement
+            val info = when {
+                p.flipMerged && agreement != null ->
+                    "Đã đối chiếu với lượt ảnh lật và gộp hai kết quả. Hai lượt lệch nhau khoảng ${(agreement * 100).roundToInt()}% cạnh ngắn của ảnh."
+                agreement != null ->
+                    "Lượt ảnh lật lệch quá nhiều so với lượt gốc nên không gộp. Kết quả đang hiện là lượt gốc."
+                else -> null
+            }
+            if (info != null) host.addView(text(info, 12.5f, MUTED).apply {
+                setPadding(0, dp(14), 0, 0); setLineSpacing(0f, 1.45f)
+            })
         }
 
         val tools = LinearLayout(this).apply {
@@ -1164,6 +1358,131 @@ class MainActivity : Activity() {
         return d
     }
 
+    // ---------- v2 filter / flip / joint editing ----------
+    private fun applyFilter() {
+        val raw = rawBitmap ?: return
+        bitmap = Filters.apply(filterId, raw, pose?.joints2d, pose?.personBox)
+    }
+
+    // Flip the whole scene: pixels, joints (labels swap on horizontal
+    // flip), 3D body, and both boxes with their manual edits. Undo
+    // history is cleared because snapshots describe the old
+    // orientation and restoring one would misalign every overlay.
+    private fun flipImage(horizontal: Boolean) {
+        val raw = rawBitmap ?: return
+        val p = pose ?: return
+        val w = raw.width; val h = raw.height
+        val matrix = Matrix().apply {
+            if (horizontal) postScale(-1f, 1f) else postScale(1f, -1f)
+        }
+        rawBitmap = Bitmap.createBitmap(raw, 0, 0, w, h, matrix, true)
+        for (i in 0 until 70) {
+            if (horizontal) p.joints2d[i][0] = w - p.joints2d[i][0]
+            else p.joints2d[i][1] = h - p.joints2d[i][1]
+        }
+        val joints3d = Array(70) { i ->
+            val j = p.joints3d[i]
+            if (horizontal) Vec3(-j.x, j.y, j.z) else Vec3(j.x, -j.y, j.z)
+        }
+        if (horizontal) {
+            for (pair in MIRROR_JOINT_PAIRS) {
+                val a = pair[0]; val b = pair[1]
+                val t2 = p.joints2d[a].copyOf()
+                p.joints2d[a][0] = p.joints2d[b][0]
+                p.joints2d[a][1] = p.joints2d[b][1]
+                p.joints2d[b][0] = t2[0]; p.joints2d[b][1] = t2[1]
+                val t3 = joints3d[a]; joints3d[a] = joints3d[b]; joints3d[b] = t3
+            }
+        }
+        val vertices = p.vertices.copyOf()
+        var vi = 0
+        while (vi + 2 < vertices.size) {
+            if (horizontal) vertices[vi] = -vertices[vi]
+            else vertices[vi + 1] = -vertices[vi + 1]
+            vi += 3
+        }
+        val personBox = if (horizontal) doubleArrayOf(
+            1 - p.personBox[2], p.personBox[1], 1 - p.personBox[0], p.personBox[3]
+        ) else doubleArrayOf(
+            p.personBox[0], 1 - p.personBox[3], p.personBox[2], 1 - p.personBox[1]
+        )
+        val camTrans = if (horizontal) Vec3(-p.camTrans.x, p.camTrans.y, p.camTrans.z)
+            else Vec3(p.camTrans.x, -p.camTrans.y, p.camTrans.z)
+        pose = PoseResult(
+            p.joints2d, p.rib, p.pelvis, personBox, p.score,
+            p.runCount, p.stability, p.unstable, p.guardUsed,
+            joints3d, vertices, camTrans, p.flipAgreement, p.flipMerged
+        )
+        for (i in 0..1) {
+            boxes[i] = boxes[i]?.flipped(horizontal)
+            autoBoxes[i] = autoBoxes[i]?.flipped(horizontal)
+        }
+        if (horizontal) flipParityH = !flipParityH else flipParityV = !flipParityV
+        undoStack.clear(); redoStack.clear()
+        applyFilter()
+        stage.invalidate()
+        refreshControls()
+        toast(if (horizontal) "Đã lật ngang ảnh và hộp" else "Đã lật dọc ảnh và hộp")
+    }
+
+    // Recompute both boxes from the current (possibly hand-dragged)
+    // joints. Manual box edits are carried over as relative
+    // corrections on top of the new automatic boxes.
+    private fun recomputeBoxesFromJoints() {
+        val bmp = rawBitmap ?: return
+        val p = pose ?: return
+        if (p.vertices.isEmpty()) return
+        val (rib, pelvis) = Boxes.derive(
+            p.joints3d, p.vertices, p.camTrans, p.joints2d,
+            p.personBox, bmp.width, bmp.height
+        )
+        Boxes.applyAutoImprove(rib, rib.uncertainty, bmp.width, bmp.height)
+        Boxes.applyAutoImprove(pelvis, pelvis.uncertainty, bmp.width, bmp.height)
+        val fresh = arrayOf(editable(rib), editable(pelvis))
+        for (i in 0..1) {
+            val old = boxes[i]
+            if (old != null) {
+                fresh[i].yawDeg = old.yawDeg
+                fresh[i].pitchDeg = old.pitchDeg
+                fresh[i].leanDeg = old.leanDeg
+                fresh[i].widthScale = old.widthScale
+                fresh[i].lengthScale = old.lengthScale
+                fresh[i].shiftPxX = old.shiftPxX
+                fresh[i].shiftPxY = old.shiftPxY
+                fresh[i].recompute()
+            }
+            boxes[i] = fresh[i]
+            // The reset target becomes the new automatic box without
+            // the carried-over manual correction.
+            val auto = editable(if (i == 0) rib else pelvis)
+            autoBoxes[i] = auto
+        }
+    }
+
+    // Move one joint to an image-space point: the 2D joint follows
+    // the finger, the 3D joint slides in its own depth plane, then
+    // the boxes are re-derived from the corrected skeleton.
+    private fun moveJoint(index: Int, imgX: Float, imgY: Float) {
+        val bmp = rawBitmap ?: return
+        val p = pose ?: return
+        p.joints2d[index][0] = imgX.toDouble()
+        p.joints2d[index][1] = imgY.toDouble()
+        val focal = 1.05 * hypot(bmp.width.toDouble(), bmp.height.toDouble())
+        val camZ = max(p.joints3d[index].z + p.camTrans.z, 0.05)
+        val camX = (imgX - bmp.width / 2.0) * camZ / focal
+        val camY = (imgY - bmp.height / 2.0) * camZ / focal
+        val updated = p.joints3d.copyOf()
+        updated[index] = Vec3(
+            camX - p.camTrans.x, camY - p.camTrans.y, p.joints3d[index].z
+        )
+        pose = PoseResult(
+            p.joints2d, p.rib, p.pelvis, p.personBox, p.score,
+            p.runCount, p.stability, p.unstable, p.guardUsed,
+            updated, p.vertices, p.camTrans, p.flipAgreement, p.flipMerged
+        )
+        recomputeBoxesFromJoints()
+    }
+
     // ---------- Rendering / save / share ----------
     private fun drawOverlay(canvas: Canvas, scale: Float, ox: Float, oy: Float, forExport: Boolean) {
         val bmp = bitmap ?: return
@@ -1172,6 +1491,8 @@ class MainActivity : Activity() {
         fun X(x: Double) = ox + x.toFloat() * scale
         fun Y(y: Double) = oy + y.toFloat() * scale
         val alphaMul = partAlpha[0]
+
+        if (gridOn) drawProportionGrid(canvas, scale, ox, oy, bmp.width, bmp.height, p)
 
         if (partVisible[0]) {
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1188,6 +1509,22 @@ class MainActivity : Activity() {
             paint.style = Paint.Style.FILL
             val r = max(2f * scale, lw)
             for (j in p.joints2d) canvas.drawCircle(X(j[0]), Y(j[1]), r, paint)
+            if (!forExport && selectedPart == 0) {
+                // Draggable core joints get a white ring so the touch
+                // targets read clearly over the photo.
+                val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.WHITE; style = Paint.Style.STROKE
+                    strokeWidth = max(1.5f, lw * 0.7f)
+                }
+                val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = RED; style = Paint.Style.FILL
+                }
+                for (i in CORE_JOINTS) {
+                    val j = p.joints2d[i]
+                    canvas.drawCircle(X(j[0]), Y(j[1]), dp(7).toFloat(), fill)
+                    canvas.drawCircle(X(j[0]), Y(j[1]), dp(7).toFloat(), ring)
+                }
+            }
         }
 
         val front = arrayOf(intArrayOf(0,1), intArrayOf(1,5), intArrayOf(5,4), intArrayOf(4,0))
@@ -1269,6 +1606,49 @@ class MainActivity : Activity() {
         }
     }
 
+    // Proportion grid for drawing: rule-of-thirds lines plus
+    // head-unit rows counted down from the estimated crown. Head
+    // height is estimated from nose-to-neck distance; it is a
+    // measuring aid, not a claim about the person's proportions.
+    private fun drawProportionGrid(
+        canvas: Canvas, scale: Float, ox: Float, oy: Float,
+        imgW: Int, imgH: Int, p: PoseResult
+    ) {
+        fun X(x: Double) = ox + x.toFloat() * scale
+        fun Y(y: Double) = oy + y.toFloat() * scale
+        val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; alpha = 120
+            strokeWidth = max(1f, scale)
+            style = Paint.Style.STROKE
+        }
+        val faint = Paint(line).apply { alpha = 55 }
+        for (i in 1..2) {
+            canvas.drawLine(X(imgW * i / 3.0), Y(0.0), X(imgW * i / 3.0), Y(imgH.toDouble()), faint)
+            canvas.drawLine(X(0.0), Y(imgH * i / 3.0), X(imgW.toDouble()), Y(imgH * i / 3.0), faint)
+        }
+        // Centre lines slightly stronger.
+        canvas.drawLine(X(imgW / 2.0), Y(0.0), X(imgW / 2.0), Y(imgH.toDouble()), line)
+        val nose = p.joints2d[0]; val neck = p.joints2d[69]
+        val headH = max(hypot(nose[0] - neck[0], nose[1] - neck[1]) * 1.9, 12.0)
+        val crownY = nose[1] - headH * 0.55
+        val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; alpha = 200
+            textSize = max(11f, 13f * scale)
+            isFakeBoldText = true
+            setShadowLayer(3f, 0f, 1f, Color.BLACK)
+        }
+        var unit = 0
+        var y = crownY
+        while (y < imgH && unit <= 12) {
+            if (y >= 0) {
+                canvas.drawLine(X(0.0), Y(y), X(imgW.toDouble()), Y(y), line)
+                canvas.drawText("${unit + 1}", X(6.0), Y(y) - 4f, label)
+            }
+            unit++
+            y = crownY + unit * headH
+        }
+    }
+
     private fun renderResult(): Bitmap? {
         val bmp = bitmap ?: return null
         val out = Bitmap.createBitmap(bmp.width, bmp.height, Bitmap.Config.ARGB_8888)
@@ -1280,15 +1660,160 @@ class MainActivity : Activity() {
 
     private fun savedDir() = File(filesDir, "saved").apply { mkdirs() }
     private fun savedFiles(): List<File> =
-        savedDir().listFiles { f -> f.name.endsWith(".png") }
-            ?.sortedByDescending { it.lastModified() } ?: emptyList()
+        savedDir().listFiles { f ->
+            f.name.endsWith(".png") && !f.name.endsWith(".src.png")
+        }?.sortedByDescending { it.lastModified() } ?: emptyList()
+
+    // Sidecars for one saved result: <name>.json holds the full edit
+    // state, <name>.src.png the clean source pixels. Together they
+    // let a saved image reopen in the editor exactly as left.
+    private fun stateFileFor(file: File) =
+        File(file.parentFile, file.name.removeSuffix(".png") + ".json")
+    private fun sourceFileFor(file: File) =
+        File(file.parentFile, file.name.removeSuffix(".png") + ".src.png")
 
     private fun saveResult() {
         val rendered = renderResult() ?: return
+        val raw = rawBitmap ?: return
+        val stateJson = buildStateJson()
+        val target = editingSavedFile
+            ?: File(savedDir(), "ket-qua-${System.currentTimeMillis()}.png")
         executor.execute {
-            val file = File(savedDir(), "ket-qua-${System.currentTimeMillis()}.png")
-            FileOutputStream(file).use { rendered.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            runOnUiThread { toast("Đã lưu ảnh kết quả vào ứng dụng") }
+            FileOutputStream(target).use {
+                rendered.compress(Bitmap.CompressFormat.PNG, 100, it)
+            }
+            FileOutputStream(sourceFileFor(target)).use {
+                raw.compress(Bitmap.CompressFormat.PNG, 100, it)
+            }
+            if (stateJson != null) stateFileFor(target).writeText(stateJson)
+            runOnUiThread {
+                editingSavedFile = target
+                toast("Đã lưu ảnh kết quả. Mở lại trong Ảnh đã lưu để sửa tiếp.")
+            }
+        }
+    }
+
+    // Full edit state as JSON. Vertices are rounded to 4 decimals;
+    // they are only needed so joint dragging can re-derive boxes
+    // after reopening, and 0.1mm precision is far beyond need.
+    private fun buildStateJson(): String? {
+        val p = pose ?: return null
+        val raw = rawBitmap ?: return null
+        fun vec(v: Vec3) = JSONArray().put(v.x).put(v.y).put(v.z)
+        fun boxJson(box: EditableBox?): JSONObject? {
+            if (box == null) return null
+            val corners = JSONArray()
+            for (c in box.baseCornersCam) corners.put(vec(c))
+            return JSONObject()
+                .put("cornersCam", corners)
+                .put("lateral", vec(box.baseAxes.lateral))
+                .put("down", vec(box.baseAxes.down))
+                .put("anterior", vec(box.baseAxes.anterior))
+                .put("yaw", box.yawDeg).put("pitch", box.pitchDeg)
+                .put("lean", box.leanDeg)
+                .put("widthScale", box.widthScale)
+                .put("lengthScale", box.lengthScale)
+                .put("shiftX", box.shiftPxX).put("shiftY", box.shiftPxY)
+        }
+        val joints2d = JSONArray()
+        for (j in p.joints2d) joints2d.put(JSONArray().put(j[0]).put(j[1]))
+        val joints3d = JSONArray()
+        for (j in p.joints3d) joints3d.put(vec(j))
+        val vertices = JSONArray()
+        for (v in p.vertices) vertices.put((v * 10000).roundToInt() / 10000.0)
+        return JSONObject()
+            .put("version", 2)
+            .put("imageW", raw.width).put("imageH", raw.height)
+            .put("filter", filterId).put("grid", gridOn)
+            .put("flipH", flipParityH).put("flipV", flipParityV)
+            .put("selectedPart", selectedPart)
+            .put("visible", JSONArray(partVisible.toList()))
+            .put("colors", JSONArray(partColor.toList()))
+            .put("partWidths", JSONArray(partLineWidth.toList()))
+            .put("partAlphas", JSONArray(partAlpha.toList()))
+            .put("lineWidth", lineWidth.toDouble())
+            .put("overlayAlpha", overlayAlpha.toDouble())
+            .put("joints2d", joints2d).put("joints3d", joints3d)
+            .put("vertices", vertices)
+            .put("camTrans", vec(p.camTrans))
+            .put("personBox", JSONArray(p.personBox.toList()))
+            .put("score", p.score)
+            .put("rib", boxJson(boxes[0])).put("pelvis", boxJson(boxes[1]))
+            .put("autoRib", boxJson(autoBoxes[0]))
+            .put("autoPelvis", boxJson(autoBoxes[1]))
+            .put("warning", warningText ?: JSONObject.NULL)
+            .toString()
+    }
+
+    // Save a rendered result into the phone gallery through
+    // MediaStore. Android 10+ needs no permission for the app's own
+    // Pictures collection entry; older versions ask once.
+    private fun saveToGallery(bmp: Bitmap) {
+        if (Build.VERSION.SDK_INT < 29 &&
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingGalleryBitmap = bmp
+            requestPermissions(
+                arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), 77
+            )
+            return
+        }
+        executor.execute {
+            val name = "hop-dung-hinh-${System.currentTimeMillis()}.png"
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                if (Build.VERSION.SDK_INT >= 29) {
+                    put(
+                        MediaStore.Images.Media.RELATIVE_PATH,
+                        Environment.DIRECTORY_PICTURES + "/Hộp Dựng Hình"
+                    )
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+            val uri = try {
+                contentResolver.insert(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+                )
+            } catch (e: Throwable) { null }
+            var ok = false
+            if (uri != null) {
+                try {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        ok = bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    }
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        values.clear()
+                        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                        contentResolver.update(uri, values, null, null)
+                    }
+                } catch (e: Throwable) {
+                    ok = false
+                }
+            }
+            runOnUiThread {
+                toast(
+                    if (ok) "Đã lưu vào thư viện ảnh, thư mục Hộp Dựng Hình"
+                    else "Không lưu được vào thư viện ảnh. Hãy thử nút Lưu trong ứng dụng."
+                )
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != 77) return
+        val bmp = pendingGalleryBitmap
+        pendingGalleryBitmap = null
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED &&
+            bmp != null
+        ) {
+            saveToGallery(bmp)
+        } else {
+            toast("Chưa có quyền ghi thư viện ảnh nên chưa lưu được")
         }
     }
 
@@ -1474,7 +1999,11 @@ class MainActivity : Activity() {
             .setMessage("Chỉ ảnh kết quả trong ứng dụng bị xóa. Ảnh gốc trong thư viện của bạn vẫn nguyên.")
             .setNegativeButton("Giữ lại", null)
             .setPositiveButton("Xóa") { _, _ ->
-                files.forEach { it.delete() }
+                files.forEach {
+                    it.delete()
+                    stateFileFor(it).delete()
+                    sourceFileFor(it).delete()
+                }
                 selectedSaved.clear(); selectMode = false
                 toast("Đã xóa ${files.size} ảnh kết quả. Ảnh gốc vẫn nguyên.")
                 renderSaved()
@@ -1500,40 +2029,295 @@ class MainActivity : Activity() {
                 startActivity(Intent.createChooser(intent, "Chia sẻ ảnh kết quả"))
             }
         )))
-        root.addView(ImageView(this).apply {
-            setImageBitmap(bmp)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setBackgroundColor(STAGE_BG)
+        root.addView(ZoomImageView(this, bmp).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             )
+            contentDescription = "Ảnh kết quả. Chụm hai ngón để phóng to, kéo để di chuyển, chạm hai lần để đặt lại."
         })
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(16))
+            setBackgroundColor(BG)
+        }
+        bottom.addView(text(
+            "Chụm hai ngón để phóng to, kéo để di chuyển, chạm hai lần để đặt lại.",
+            12.5f, MUTED
+        ))
+        val canEdit = stateFileFor(file).exists() && sourceFileFor(file).exists()
+        if (canEdit) {
+            bottom.addView(primaryButton("Sửa lại hộp và khung xương") {
+                reopenSavedForEdit(file)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(12) }
+            })
+        } else {
+            bottom.addView(text(
+                "Ảnh này lưu từ bản cũ nên chưa có dữ liệu hộp để sửa lại. Ảnh lưu từ bản 2.0.0 trở đi sẽ sửa tiếp được.",
+                13f, MUTED
+            ).apply {
+                setPadding(0, dp(12), 0, 0); setLineSpacing(0f, 1.45f)
+            })
+        }
+        bottom.addView(secondaryButton("Lưu vào thư viện ảnh của máy") {
+            saveToGallery(bmp)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        })
+        root.addView(bottom)
         showContent(root)
     }
 
+    // Reopen a saved result in the editor with boxes, joints, filter
+    // and style exactly as saved. Saving from here overwrites the
+    // same saved entry instead of piling up copies.
+    private fun reopenSavedForEdit(file: File) {
+        try {
+            val src = BitmapFactory.decodeFile(sourceFileFor(file).absolutePath)
+                ?: throw IllegalArgumentException("missing source")
+            val root = JSONObject(stateFileFor(file).readText())
+            fun vecOf(arr: JSONArray) = Vec3(
+                arr.getDouble(0), arr.getDouble(1), arr.getDouble(2)
+            )
+            fun boxOf(obj: JSONObject?): EditableBox? {
+                if (obj == null) return null
+                val cornersArr = obj.getJSONArray("cornersCam")
+                val corners = Array(8) { vecOf(cornersArr.getJSONArray(it)) }
+                val axes = Frame(
+                    vecOf(obj.getJSONArray("lateral")),
+                    vecOf(obj.getJSONArray("down")),
+                    vecOf(obj.getJSONArray("anterior"))
+                )
+                val focal = 1.05 * hypot(src.width.toDouble(), src.height.toDouble())
+                val box = EditableBox(
+                    corners, axes, focal, src.width / 2.0, src.height / 2.0
+                )
+                box.yawDeg = obj.optDouble("yaw", 0.0)
+                box.pitchDeg = obj.optDouble("pitch", 0.0)
+                box.leanDeg = obj.optDouble("lean", 0.0)
+                box.widthScale = obj.optDouble("widthScale", 1.0)
+                box.lengthScale = obj.optDouble("lengthScale", 1.0)
+                box.shiftPxX = obj.optDouble("shiftX", 0.0)
+                box.shiftPxY = obj.optDouble("shiftY", 0.0)
+                box.recompute()
+                return box
+            }
+            val joints2dArr = root.getJSONArray("joints2d")
+            val joints2d = Array(70) { i ->
+                val a = joints2dArr.getJSONArray(i)
+                doubleArrayOf(a.getDouble(0), a.getDouble(1))
+            }
+            val joints3dArr = root.getJSONArray("joints3d")
+            val joints3d = Array(70) { vecOf(joints3dArr.getJSONArray(it)) }
+            val verticesArr = root.optJSONArray("vertices")
+            val vertices = if (verticesArr != null) {
+                FloatArray(verticesArr.length()) { verticesArr.getDouble(it).toFloat() }
+            } else FloatArray(0)
+            val personBoxArr = root.getJSONArray("personBox")
+            val personBox = DoubleArray(4) { personBoxArr.getDouble(it) }
+            val rib = boxOf(root.optJSONObject("rib"))
+            val pelvis = boxOf(root.optJSONObject("pelvis"))
+            // PoseResult boxes are only read for uncertainty display;
+            // rebuild light stand-ins from the editable corners.
+            fun standIn(name: String, box: EditableBox?): Box3D {
+                val cornersCam = box?.baseCornersCam
+                    ?: Array(8) { Vec3(0.0, 0.0, 1.0) }
+                val axes = box?.baseAxes ?: Frame(
+                    Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), Vec3(0.0, 0.0, -1.0)
+                )
+                val corners2d = Array(8) { i ->
+                    doubleArrayOf(
+                        box?.corners?.get(i * 2) ?: 0.0,
+                        box?.corners?.get(i * 2 + 1) ?: 0.0
+                    )
+                }
+                var centre = Vec3(0.0, 0.0, 0.0)
+                for (c in cornersCam) centre += c
+                return Box3D(
+                    name, cornersCam, corners2d, axes, centre * 0.125,
+                    0.0, 0.0, 0.0, 0.0
+                )
+            }
+            rawBitmap = src
+            filterId = root.optString("filter", Filters.NONE)
+            gridOn = root.optBoolean("grid", false)
+            flipParityH = root.optBoolean("flipH", false)
+            flipParityV = root.optBoolean("flipV", false)
+            selectedPart = root.optInt("selectedPart", 1).coerceIn(0, 2)
+            val visible = root.optJSONArray("visible")
+            if (visible != null) for (i in 0..2) {
+                partVisible[i] = visible.optBoolean(i, true)
+            }
+            val colors = root.optJSONArray("colors")
+            if (colors != null) for (i in 0..2) {
+                partColor[i] = colors.optInt(i, partColor[i])
+            }
+            val widths = root.optJSONArray("partWidths")
+            if (widths != null) for (i in 0..2) {
+                partLineWidth[i] = widths.optDouble(i, 2.5).toFloat()
+            }
+            val alphas = root.optJSONArray("partAlphas")
+            if (alphas != null) for (i in 0..2) {
+                partAlpha[i] = alphas.optDouble(i, 1.0).toFloat()
+            }
+            lineWidth = root.optDouble("lineWidth", 2.5).toFloat()
+            overlayAlpha = root.optDouble("overlayAlpha", 1.0).toFloat()
+            warningText = if (root.isNull("warning")) null
+                else root.optString("warning").ifEmpty { null }
+            pose = PoseResult(
+                joints2d, standIn("rib", rib), standIn("pelvis", pelvis),
+                personBox, root.optDouble("score", 0.0),
+                joints3d = joints3d, vertices = vertices,
+                camTrans = vecOf(root.getJSONArray("camTrans"))
+            )
+            boxes[0] = rib; boxes[1] = pelvis
+            autoBoxes[0] = boxOf(root.optJSONObject("autoRib")) ?: rib?.copy()
+            autoBoxes[1] = boxOf(root.optJSONObject("autoPelvis")) ?: pelvis?.copy()
+            undoStack.clear(); redoStack.clear()
+            editingSavedFile = file
+            fromShare = false
+            applyFilter()
+            showResult()
+            toast("Đã mở lại ảnh đã lưu để sửa tiếp")
+        } catch (e: Throwable) {
+            toast("Không mở lại được dữ liệu sửa của ảnh này")
+        }
+    }
+
     // ---------- Views ----------
-    inner class LogoView(ctx: android.content.Context) : View(ctx) {
+    // Home cover: the product in one drawing. Blue rib box and red
+    // dashed pelvis box over a faint proportion grid, with the spine
+    // dots running through both. Same motif as the app icon.
+    inner class CoverView(ctx: android.content.Context) : View(ctx) {
         override fun onDraw(canvas: Canvas) {
-            val s = width.toFloat()
-            val blue = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = BLUE; style = Paint.Style.STROKE; strokeWidth = s * 0.06f
+            val w = width.toFloat(); val h = height.toFloat()
+            val panel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = PANEL }
+            canvas.drawRoundRect(RectF(0f, 0f, w, h), dp(18).toFloat(), dp(18).toFloat(), panel)
+            val grid = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE; alpha = 26; strokeWidth = 1.5f
+                style = Paint.Style.STROKE
             }
-            val red = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#E04A3A"); style = Paint.Style.STROKE
-                strokeWidth = s * 0.06f
-                pathEffect = DashPathEffect(floatArrayOf(s * 0.12f, s * 0.09f), 0f)
+            for (i in 1..3) {
+                canvas.drawLine(w * i / 4, dp(10).toFloat(), w * i / 4, h - dp(10), grid)
+                canvas.drawLine(dp(10).toFloat(), h * i / 4, w - dp(10), h * i / 4, grid)
             }
-            val grey = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = MUTED; style = Paint.Style.STROKE; strokeWidth = s * 0.04f
+            // Figure centre, slightly right so the boxes read as the subject.
+            val cx = w * 0.52f
+            val headR = h * 0.085f
+            val headCy = h * 0.17f
+            val bone = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#E8E3D8"); style = Paint.Style.STROKE
+                strokeWidth = h * 0.018f; strokeCap = Paint.Cap.ROUND
             }
-            val a = RectF(s * 0.08f, s * 0.30f, s * 0.68f, s * 0.90f)
-            val b = RectF(s * 0.32f, s * 0.08f, s * 0.92f, s * 0.68f)
-            canvas.drawLine(a.left, a.top, b.left, b.top, grey)
-            canvas.drawLine(a.right, a.top, b.right, b.top, grey)
-            canvas.drawLine(a.right, a.bottom, b.right, b.bottom, grey)
-            canvas.drawLine(a.left, a.bottom, b.left, b.bottom, grey)
-            canvas.drawRect(b, red)
-            canvas.drawRect(a, blue)
+            canvas.drawCircle(cx, headCy, headR, bone)
+            // Spine through both boxes, then simple limb lines.
+            canvas.drawLine(cx, headCy + headR, cx - w * 0.015f, h * 0.80f, bone)
+            canvas.drawLine(cx - w * 0.10f, h * 0.34f, cx + w * 0.10f, h * 0.34f, bone)
+            canvas.drawLine(cx - w * 0.10f, h * 0.34f, cx - w * 0.16f, h * 0.58f, bone)
+            canvas.drawLine(cx + w * 0.10f, h * 0.34f, cx + w * 0.17f, h * 0.52f, bone)
+            canvas.drawLine(cx - w * 0.055f, h * 0.80f, cx - w * 0.09f, h * 0.97f, bone)
+            canvas.drawLine(cx + w * 0.045f, h * 0.80f, cx + w * 0.11f, h * 0.95f, bone)
+
+            fun box3d(
+                left: Float, top: Float, right: Float, bottom: Float,
+                dx: Float, dy: Float, color: Int, dashed: Boolean
+            ) {
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    this.color = color; style = Paint.Style.STROKE
+                    strokeWidth = h * 0.022f; strokeJoin = Paint.Join.ROUND
+                    if (dashed) pathEffect = DashPathEffect(
+                        floatArrayOf(h * 0.045f, h * 0.035f), 0f
+                    )
+                }
+                val back = Paint(paint).apply { alpha = 130 }
+                canvas.drawRect(left + dx, top + dy, right + dx, bottom + dy, back)
+                canvas.drawLine(left, top, left + dx, top + dy, back)
+                canvas.drawLine(right, top, right + dx, top + dy, back)
+                canvas.drawLine(right, bottom, right + dx, bottom + dy, back)
+                canvas.drawLine(left, bottom, left + dx, bottom + dy, back)
+                canvas.drawRect(left, top, right, bottom, paint)
+            }
+            box3d(
+                cx - w * 0.135f, h * 0.285f, cx + w * 0.135f, h * 0.585f,
+                w * 0.055f, -h * 0.055f, BLUE, false
+            )
+            box3d(
+                cx - w * 0.115f, h * 0.645f, cx + w * 0.115f, h * 0.845f,
+                w * 0.05f, -h * 0.045f, Color.parseColor("#E04A3A"), true
+            )
+            val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE; style = Paint.Style.FILL
+            }
+            for (fy in listOf(0.34f, 0.50f, 0.68f, 0.80f)) {
+                canvas.drawCircle(cx - w * 0.008f, h * fy, h * 0.016f, dot)
+            }
+        }
+    }
+
+    // Pinch-zoom viewer for saved results: two-finger scale, drag to
+    // pan while zoomed, double tap to reset.
+    inner class ZoomImageView(
+        ctx: android.content.Context, private val bmp: Bitmap
+    ) : View(ctx) {
+        private var zoom = 1f
+        private var panX = 0f
+        private var panY = 0f
+        private var lastX = 0f
+        private var lastY = 0f
+        private var lastTapAt = 0L
+
+        private val scaleDetector = ScaleGestureDetector(ctx,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    zoom = (zoom * detector.scaleFactor).coerceIn(1f, 8f)
+                    if (zoom == 1f) { panX = 0f; panY = 0f }
+                    invalidate()
+                    return true
+                }
+            })
+
+        init { setBackgroundColor(STAGE_BG) }
+
+        override fun onDraw(canvas: Canvas) {
+            val fit = min(width.toFloat() / bmp.width, height.toFloat() / bmp.height)
+            val s = fit * zoom
+            val ox = (width - bmp.width * s) / 2 + panX
+            val oy = (height - bmp.height * s) / 2 + panY
+            canvas.drawBitmap(
+                bmp, null,
+                RectF(ox, oy, ox + bmp.width * s, oy + bmp.height * s),
+                Paint(Paint.FILTER_BITMAP_FLAG)
+            )
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            scaleDetector.onTouchEvent(event)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val now = System.currentTimeMillis()
+                    if (now - lastTapAt < 300) {
+                        zoom = 1f; panX = 0f; panY = 0f
+                        invalidate()
+                    }
+                    lastTapAt = now
+                    lastX = event.x; lastY = event.y
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (event.pointerCount == 1 && zoom > 1f) {
+                        panX += event.x - lastX
+                        panY += event.y - lastY
+                        invalidate()
+                    }
+                    lastX = event.x; lastY = event.y
+                    return true
+                }
+            }
+            return true
         }
     }
 
@@ -1541,7 +2325,8 @@ class MainActivity : Activity() {
         private var zoom = 1f
         private var panX = 0f
         private var panY = 0f
-        private var dragMode = 0 // 0 none, 1 move, 2 resize, 3 rotate, 4 pan
+        private var dragMode = 0 // 0 none, 1 move, 2 resize, 3 rotate, 4 pan, 5 tilt, 6 joint
+        private var dragJoint = -1
         private var lastX = 0f; private var lastY = 0f
         private var lastAngle = 0.0
         private var dragSnapshot: Snapshot? = null
@@ -1653,7 +2438,23 @@ class MainActivity : Activity() {
                     lastX = event.x; lastY = event.y
                     dragSnapshot = snapshot()
                     val sel = if (selectedPart > 0) boxes[selectedPart - 1] else null
+                    dragJoint = -1
+                    if (selectedPart == 0 && partVisible[0]) {
+                        val p = pose
+                        if (p != null) {
+                            var bestDist = dp(32).toFloat()
+                            for (i in CORE_JOINTS) {
+                                val sp = toScreen(PointF(
+                                    p.joints2d[i][0].toFloat(),
+                                    p.joints2d[i][1].toFloat()
+                                ))
+                                val d = hypot(event.x - sp.x, event.y - sp.y)
+                                if (d < bestDist) { bestDist = d; dragJoint = i }
+                            }
+                        }
+                    }
                     dragMode = when {
+                        dragJoint >= 0 -> 6
                         sel != null && partVisible[selectedPart] &&
                             hypot(event.x - resizeHandlePos(sel).x, event.y - resizeHandlePos(sel).y) < dp(28) -> 2
                         sel != null && partVisible[selectedPart] &&
@@ -1706,13 +2507,19 @@ class MainActivity : Activity() {
                         4 -> if (zoom > 1f) {
                             panX += dxScreen; panY += dyScreen
                         }
+                        6 -> if (dragJoint >= 0) {
+                            moveJoint(dragJoint, img.x, img.y)
+                        }
                     }
                     lastX = event.x; lastY = event.y
                     invalidate()
                     return true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (dragMode in 1..3 || dragMode == 5) {
+                    if (dragMode in 1..3 || dragMode == 5 || dragMode == 6) {
+                        if (dragMode == 6 && filterId == Filters.BLUR_BG) {
+                            applyFilter()
+                        }
                         val snap = dragSnapshot
                         if (snap != null) {
                             undoStack.addLast(snap)

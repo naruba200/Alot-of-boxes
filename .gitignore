@@ -9,3 +9,5 @@ local.properties
 *.jks
 app/src/main/assets/models/*.onnx
 app/src/main/assets/sample.jpg
+app/src/main/res/mipmap-*/ic_launcher.png
+app/src/main/res/drawable-nodpi/ic_launcher_foreground.png

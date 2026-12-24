@@ -67,8 +67,14 @@ class Pipeline(private val ctx: Context) {
     // ---- Full HTML pipeline: detector guard + adaptive multicrop 1/3/7 ----
     private class Run(
         val name: String, val box: DoubleArray,
-        val joints2d: Array<DoubleArray>, val rib: Box3D, val pelvis: Box3D
-    )
+        val joints2d: Array<DoubleArray>, val rib: Box3D, val pelvis: Box3D,
+        val joints3d: Array<Vec3> = Array(70) { Vec3(0.0, 0.0, 0.0) },
+        val vertices: FloatArray = FloatArray(0),
+        val camTrans: Vec3 = Vec3(0.0, 0.0, 0.0)
+    ) {
+        fun renamed(name: String, box: DoubleArray) =
+            Run(name, box, joints2d, rib, pelvis, joints3d, vertices, camTrans)
+    }
     private class Det(val box: DoubleArray, val score: Double)
 
     fun analyze(bmp: Bitmap): PoseResult {
@@ -82,13 +88,13 @@ class Pipeline(private val ctx: Context) {
         val cache = HashMap<String, Run>()
         fun runCached(name: String, box: DoubleArray): Run {
             val key = box.joinToString(",") { "%.5f".format(it) }
-            cache[key]?.let { return Run(name, box, it.joints2d, it.rib, it.pelvis) }
+            cache[key]?.let { return it.renamed(name, box) }
             val fit = fit(bmp, imgPx, box)
             val (joints3d, vertices) = body(fit.mhr, fit.shape)
             val (rib, pelvis) = Boxes.derive(
                 joints3d, vertices, fit.camTrans, fit.joints2d, box, w, h
             )
-            val r = Run(name, box, fit.joints2d, rib, pelvis)
+            val r = Run(name, box, fit.joints2d, rib, pelvis, joints3d, vertices, fit.camTrans)
             cache[key] = r
             return r
         }
@@ -139,7 +145,7 @@ class Pipeline(private val ctx: Context) {
                     else -> {
                         base = winner.box
                         if (winner.name == "guard-rival") selected = winner.det
-                        runs = mutableListOf(Run("tight", base, winner.run.joints2d, winner.run.rib, winner.run.pelvis))
+                        runs = mutableListOf(winner.run.renamed("tight", base))
                     }
                 }
             }
@@ -203,7 +209,170 @@ class Pipeline(private val ctx: Context) {
         return PoseResult(
             best.joints2d, rib, pelvis, base, selected?.score ?: 0.0,
             runCount = runs.size, stability = stability,
-            unstable = unstable, guardUsed = guardTriggered
+            unstable = unstable, guardUsed = guardTriggered,
+            joints3d = best.joints3d, vertices = best.vertices,
+            camTrans = best.camTrans
+        )
+    }
+
+    // ---- v2 flipped-image ensemble ----
+    // The full pipeline runs again on a horizontally flipped copy.
+    // Mirroring that result back (coordinates mirrored, left/right
+    // joint labels swapped, box corner indices remapped so the
+    // lateral sign convention matches) gives a second, partly
+    // independent estimate of the same pose: model bias toward one
+    // side of the frame cancels in the average. The merge only
+    // happens when the two estimates agree; a flipped run that found
+    // a different person or collapsed is discarded and the normal
+    // result stands, so the ensemble can only help or abstain.
+    // Cost: roughly double analysis time. Sessions are shared, so
+    // there is no extra model-load cost.
+    fun analyzeEnsemble(bmp: Bitmap): PoseResult {
+        val orig = analyze(bmp)
+        val flipped = try {
+            val m = Matrix().apply { postScale(-1f, 1f) }
+            val fb = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+            try {
+                mirrorResult(analyze(fb), bmp.width)
+            } finally {
+                if (fb !== bmp) fb.recycle()
+            }
+        } catch (e: Throwable) {
+            return orig
+        }
+        val w = bmp.width; val h = bmp.height
+        val core = intArrayOf(0, 5, 6, 9, 10, 11, 12, 67, 68, 69)
+        var jointSq = 0.0
+        for (i in core) {
+            val dx = orig.joints2d[i][0] - flipped.joints2d[i][0]
+            val dy = orig.joints2d[i][1] - flipped.joints2d[i][1]
+            jointSq += dx * dx + dy * dy
+        }
+        val jointRms = sqrt(jointSq / core.size) / min(w, h)
+        var cornerSq = 0.0
+        val oc = orig.rib.corners2d + orig.pelvis.corners2d
+        val fc = flipped.rib.corners2d + flipped.pelvis.corners2d
+        for (i in 0 until 16) {
+            val dx = (oc[i][0] - fc[i][0]) / w
+            val dy = (oc[i][1] - fc[i][1]) / h
+            cornerSq += dx * dx + dy * dy
+        }
+        val cornerRms = sqrt(cornerSq / 16)
+        if (jointRms > 0.06 || cornerRms > 0.08) {
+            return PoseResult(
+                orig.joints2d, orig.rib, orig.pelvis, orig.personBox, orig.score,
+                orig.runCount, orig.stability, orig.unstable, orig.guardUsed,
+                orig.joints3d, orig.vertices, orig.camTrans,
+                flipAgreement = jointRms, flipMerged = false
+            )
+        }
+        fun avgJoints(a: Array<DoubleArray>, b: Array<DoubleArray>) =
+            Array(70) { i -> doubleArrayOf((a[i][0] + b[i][0]) / 2, (a[i][1] + b[i][1]) / 2) }
+        fun avgVec(a: Array<Vec3>, b: Array<Vec3>) =
+            Array(70) { i -> (a[i] + b[i]) * 0.5 }
+        val vertices = if (orig.vertices.size == flipped.vertices.size &&
+            orig.vertices.isNotEmpty()
+        ) {
+            FloatArray(orig.vertices.size) { i ->
+                (orig.vertices[i] + flipped.vertices[i]) / 2f
+            }
+        } else orig.vertices
+        return PoseResult(
+            avgJoints(orig.joints2d, flipped.joints2d),
+            mergeBox(orig.rib, flipped.rib, w, h),
+            mergeBox(orig.pelvis, flipped.pelvis, w, h),
+            DoubleArray(4) { (orig.personBox[it] + flipped.personBox[it]) / 2 },
+            max(orig.score, flipped.score),
+            runCount = orig.runCount + flipped.runCount,
+            stability = orig.stability,
+            unstable = orig.unstable && flipped.unstable,
+            guardUsed = orig.guardUsed || flipped.guardUsed,
+            joints3d = avgVec(orig.joints3d, flipped.joints3d),
+            vertices = vertices,
+            camTrans = (orig.camTrans + flipped.camTrans) * 0.5,
+            flipAgreement = jointRms, flipMerged = true
+        )
+    }
+
+    // Mirror a result computed on the flipped image back into the
+    // original frame. Corner remap [1,0,3,2,5,4,7,6] swaps the
+    // lateral-sign pairs; the frame keeps anterior = down x lateral
+    // by negating the mirrored lateral axis. Verified numerically
+    // against the EditableBox projection before shipping.
+    private fun mirrorResult(r: PoseResult, w: Int): PoseResult {
+        val joints2d = Array(70) { i ->
+            doubleArrayOf(w - r.joints2d[i][0], r.joints2d[i][1])
+        }
+        val joints3d = Array(70) { i ->
+            Vec3(-r.joints3d[i].x, r.joints3d[i].y, r.joints3d[i].z)
+        }
+        for (pair in MIRROR_JOINT_PAIRS) {
+            val a = pair[0]; val b = pair[1]
+            val t2 = joints2d[a]; joints2d[a] = joints2d[b]; joints2d[b] = t2
+            val t3 = joints3d[a]; joints3d[a] = joints3d[b]; joints3d[b] = t3
+        }
+        val vertices = r.vertices.copyOf()
+        var i = 0
+        while (i + 2 < vertices.size) {
+            vertices[i] = -vertices[i]
+            i += 3
+        }
+        fun mirrorBox(box: Box3D): Box3D {
+            val remap = intArrayOf(1, 0, 3, 2, 5, 4, 7, 6)
+            val cornersCam = Array(8) { k ->
+                val c = box.cornersCam[remap[k]]
+                Vec3(-c.x, c.y, c.z)
+            }
+            val corners2d = Array(8) { k ->
+                val c = box.corners2d[remap[k]]
+                doubleArrayOf(w - c[0], c[1])
+            }
+            val axes = Frame(
+                Vec3(box.axes.lateral.x, -box.axes.lateral.y, -box.axes.lateral.z),
+                Vec3(-box.axes.down.x, box.axes.down.y, box.axes.down.z),
+                Vec3(-box.axes.anterior.x, box.axes.anterior.y, box.axes.anterior.z)
+            )
+            val out = Box3D(
+                box.name, cornersCam, corners2d, axes,
+                Vec3(-box.anchorCam.x, box.anchorCam.y, box.anchorCam.z),
+                box.widthM, box.lengthM, box.depthM, box.uncertainty
+            )
+            return out
+        }
+        return PoseResult(
+            joints2d, mirrorBox(r.rib), mirrorBox(r.pelvis),
+            doubleArrayOf(
+                1 - r.personBox[2], r.personBox[1],
+                1 - r.personBox[0], r.personBox[3]
+            ),
+            r.score, r.runCount, r.stability, r.unstable, r.guardUsed,
+            joints3d, vertices,
+            Vec3(-r.camTrans.x, r.camTrans.y, r.camTrans.z)
+        )
+    }
+
+    private fun mergeBox(a: Box3D, b: Box3D, w: Int, h: Int): Box3D {
+        val cornersCam = Array(8) { i -> (a.cornersCam[i] + b.cornersCam[i]) * 0.5 }
+        // Average frames, then re-orthonormalize keeping
+        // anterior = down x lateral so face visibility stays correct.
+        var lateral = (a.axes.lateral + b.axes.lateral)
+            .unit(a.axes.lateral)
+        var down = (a.axes.down + b.axes.down).unit(a.axes.down)
+        down = (down - lateral * down.dot(lateral)).unit(a.axes.down)
+        val anterior = down.cross(lateral).unit(a.axes.anterior)
+        lateral = anterior.cross(down).unit(lateral)
+        val focal = 1.05 * hypot(w.toDouble(), h.toDouble())
+        val corners2d = cornersCam.map { p ->
+            doubleArrayOf(
+                focal * p.x / max(p.z, 0.05) + w / 2.0,
+                focal * p.y / max(p.z, 0.05) + h / 2.0
+            )
+        }.toTypedArray()
+        return Box3D(
+            a.name, cornersCam, corners2d, Frame(lateral, down, anterior),
+            (a.anchorCam + b.anchorCam) * 0.5,
+            (a.widthM + b.widthM) / 2, (a.lengthM + b.lengthM) / 2,
+            (a.depthM + b.depthM) / 2, (a.uncertainty + b.uncertainty) / 2
         )
     }
 
