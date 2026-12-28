@@ -18,6 +18,70 @@ import java.nio.ByteBuffer
 import java.nio.FloatBuffer
 import kotlin.math.*
 
+// ---- Top-level internal helpers (extracted from Pipeline for unit testing) ----
+
+// Intersection-over-union of two normalized boxes [x1, y1, x2, y2].
+internal fun iou(a: DoubleArray, b: DoubleArray): Double {
+    val iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    val ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    val inter = iw * ih
+    val areaA = (a[2] - a[0]) * (a[3] - a[1]); val areaB = (b[2] - b[0]) * (b[3] - b[1])
+    return inter / max(1e-9, areaA + areaB - inter)
+}
+
+// Guard metrics computed from a Run and a candidate box. Pure function:
+// no Pipeline state, no Android, no ONNX.
+internal fun guardMetrics(run: Run, box: DoubleArray, w: Int, h: Int): GuardM {
+    val s = min(w, h).toDouble()
+    fun p(i: Int) = doubleArrayOf(run.joints2d[i][0] / s, run.joints2d[i][1] / s)
+    val sm = doubleArrayOf((p(5)[0] + p(6)[0]) / 2, (p(5)[1] + p(6)[1]) / 2)
+    val hm = doubleArrayOf((p(9)[0] + p(10)[0]) / 2, (p(9)[1] + p(10)[1]) / 2)
+    val torso = hypot(sm[0] - hm[0], sm[1] - hm[1])
+    val shoulder = hypot(p(67)[0] - p(68)[0], p(67)[1] - p(68)[1])
+    val hip = hypot(p(9)[0] - p(10)[0], p(9)[1] - p(10)[1])
+    val core = intArrayOf(5, 6, 9, 10, 67, 68, 69)
+    val xs = core.map { p(it)[0] }; val ys = core.map { p(it)[1] }
+    val center = doubleArrayOf(
+        (xs.min() + xs.max()) / 2 * s / w, (ys.min() + ys.max()) / 2 * s / h
+    )
+    val coreInside = core.count {
+        run.joints2d[it][0] in box[0] * w..box[2] * w &&
+            run.joints2d[it][1] in box[1] * h..box[3] * h
+    }
+    val cornersInside = (run.rib.corners2d + run.pelvis.corners2d).count {
+        it[0] in 0.0..w.toDouble() && it[1] in 0.0..h.toDouble()
+    }
+    return GuardM(torso, shoulder / max(torso, 1e-6), hip / max(torso, 1e-6),
+        center, coreInside, cornersInside)
+}
+
+// Guard score: higher = better candidate. Pure function of GuardM + box + detection score.
+internal fun guardScore(
+    name: String, box: DoubleArray, detScore: Double, run: Run, fm: GuardM, w: Int, h: Int
+): Double {
+    val m = guardMetrics(run, box, w, h)
+    var score = 0.6 * detScore + 1.4 * min(m.shoulderTorso, 0.7) + 1.1 * min(m.hipTorso, 0.4)
+    if (m.shoulderTorso < 0.18 && m.hipTorso < 0.18) score -= 1.2
+    score += if (m.torso in 0.10..0.80) 0.35 else -0.6
+    score += 0.45 * m.coreInside / 7 + 0.30 * m.cornersInside / 16
+    val bw = box[2] - box[0]; val bh = box[3] - box[1]
+    if (bw < 0.08 || bh < 0.12 || bw * bh < 0.025) score -= 2
+    if (name != "guard-fallback") {
+        val dc = hypot(m.center[0] - fm.center[0], m.center[1] - fm.center[1])
+        score -= 1.1 * min(dc, 0.6)
+    }
+    return score
+}
+
+// Stub for a future 2D pose estimator (e.g. MoveNet Lightning,
+// RTMDet pose head). When a compatible ONNX model is added to
+// assets/models/, implement estimateJoints() to return initial
+// 2D joints that guide the InstantHMR crop. Returns null until then,
+// in which case the detector box is used as before.
+internal object PoseEstimator {
+    fun estimateJoints(bmp: android.graphics.Bitmap): Array<DoubleArray>? = null
+}
+
 // Real pipeline: RTMDet person -> InstantHMR fit2 -> mhr-body -> v8 boxes.
 // CPU execution provider only. XNNPACK was removed 2026-12-24: on the
 // Dimensity 1050 test phone it silently contracted the whole pose
@@ -46,16 +110,36 @@ class Pipeline(private val ctx: Context) {
         return o
     }
 
+    // Resolve model asset: prefer an INT8-quantized variant
+    // (models/xxx_quantized.onnx) if present, otherwise fall back to
+    // the FP32 original. Quantize offline with ONNX Runtime's
+    // quantization tools for a 2–4× CPU speedup on ARM (NEON dot-product).
+    // Models are not committed to this repo; see README.md for the list.
+    private fun resolveModel(model: String): String {
+        val base = model.removeSuffix(".onnx")
+        val quantized = "$base" + "_quantized.onnx"
+        return if (assetExists(quantized)) quantized else model
+    }
+
+    private fun assetExists(name: String): Boolean {
+        return try {
+            ctx.assets.open(name).use { return true }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun session(model: String): OrtSession {
+        val resolved = resolveModel(model)
         synchronized(SESSIONS) {
-            SESSIONS[model]?.let { return it }
-            val bytes = ctx.assets.open("models/$model").readBytes()
-            val opts = options(model)
+            SESSIONS[resolved]?.let { return it }
+            val bytes = ctx.assets.open("models/$resolved").readBytes()
+            val opts = options(resolved)
             val created = env.createSession(bytes, opts)
             // Options object must outlive creation only; session keeps
             // its own copy of the settings.
             try { opts.close() } catch (_: Throwable) { }
-            SESSIONS[model] = created
+            SESSIONS[resolved] = created
             return created
         }
     }
@@ -65,7 +149,7 @@ class Pipeline(private val ctx: Context) {
 
 
     // ---- Full HTML pipeline: detector guard + adaptive multicrop 1/3/7 ----
-    private class Run(
+    internal class Run(
         val name: String, val box: DoubleArray,
         val joints2d: Array<DoubleArray>, val rib: Box3D, val pelvis: Box3D,
         val joints3d: Array<Vec3> = Array(70) { Vec3(0.0, 0.0, 0.0) },
@@ -75,7 +159,7 @@ class Pipeline(private val ctx: Context) {
         fun renamed(name: String, box: DoubleArray) =
             Run(name, box, joints2d, rib, pelvis, joints3d, vertices, camTrans)
     }
-    private class Det(val box: DoubleArray, val score: Double)
+    internal class Det(val box: DoubleArray, val score: Double)
 
     // hintBox: person box derived from user-corrected joints.
     // InstantHMR has no joint-prompt input (image/cliff/crop/cam
@@ -180,16 +264,23 @@ class Pipeline(private val ctx: Context) {
                 }
             }
             when {
-                max(initialU.first, initialU.second) >= 0.35 -> {
+                // High uncertainty: run the full variant sweep (expand +
+                // directional shifts) and pick the median-stable result.
+                max(initialU.first, initialU.second) >= 0.40 -> {
                     addVariants(1..6)
                     val sel = selectStable(runs, w, h); best = sel.first; stability = sel.second
                 }
+                // Confident detection and anatomically plausible: trust the
+                // tight box, no extra variants needed.
                 confident && plausible(runs[0], base, w, h) -> best = runs[0]
                 else -> {
+                    // Mildly uncertain: try the two cheapest expansions first.
                     addVariants(1..2)
                     var sel = selectStable(runs, w, h); best = sel.first; stability = sel.second
                     val unc3 = uncertainty(best, base, w, h, runs)
-                    if ((stability ?: 0.0) > 0.015 || !plausible(best, base, w, h) ||
+                    // Only pay for directional-shift variants if still unstable,
+                    // implausible, or uncertain.
+                    if ((stability ?: 0.0) > 0.020 || !plausible(best, base, w, h) ||
                         max(unc3.first, unc3.second) >= 0.35) {
                         addVariants(3..6)
                         sel = selectStable(runs, w, h); best = sel.first; stability = sel.second
@@ -229,10 +320,24 @@ class Pipeline(private val ctx: Context) {
     // happens when the two estimates agree; a flipped run that found
     // a different person or collapsed is discarded and the normal
     // result stands, so the ensemble can only help or abstain.
-    // Cost: roughly double analysis time. Sessions are shared, so
-    // there is no extra model-load cost.
+    //
+    // SPEED OPTIMISATION: skip the flipped pass entirely when the
+    // original result is already confident (low uncertainty, no
+    // guard triggered). The ensemble can only help or abstain, so
+    // skipping it on easy images roughly halves analysis time with
+    // no accuracy loss on confident cases.
     fun analyzeEnsemble(bmp: Bitmap, hintBox: DoubleArray? = null): PoseResult {
         val orig = analyze(bmp, hintBox)
+        val origUnc = max(orig.rib.uncertainty, orig.pelvis.uncertainty)
+        // Confident and stable: no need for the second, expensive pass.
+        if (origUnc < 0.22 && !orig.guardUsed && !orig.unstable) {
+            return PoseResult(
+                orig.joints2d, orig.rib, orig.pelvis, orig.personBox, orig.score,
+                orig.runCount, orig.stability, orig.unstable, orig.guardUsed,
+                orig.joints3d, orig.vertices, orig.camTrans,
+                flipAgreement = null, flipMerged = false
+            )
+        }
         val flipped = try {
             val m = Matrix().apply { postScale(-1f, 1f) }
             val fb = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
@@ -296,6 +401,55 @@ class Pipeline(private val ctx: Context) {
             camTrans = (orig.camTrans + flipped.camTrans) * 0.5,
             flipAgreement = jointRms, flipMerged = true
         )
+    }
+
+    // ACCURACY: compute a refined person box from the derived boxes +
+    // joints, expanding to include head, hands, and feet that the
+    // detector may have cut off. Used for a second analysis pass.
+    internal fun refinePersonBox(pose: PoseResult, w: Int, h: Int): DoubleArray {
+        val j = pose.joints2d
+        val personBox = pose.personBox
+        // Start from the detected person box.
+        var x1 = personBox[0] * w
+        var y1 = personBox[1] * h
+        var x2 = personBox[2] * w
+        var y2 = personBox[3] * h
+
+        // Expand to include head (nose = joint 0).
+        val nose = j[0]
+        if (nose[0].isFinite() && nose[1].isFinite()) {
+            x1 = min(x1, nose[0]); y1 = min(y1, nose[1])
+            x2 = max(x2, nose[0]); y2 = max(y2, nose[1])
+        }
+
+        // Expand to include feet/ankles (joints 17, 20 = ankles;
+        // 13, 14 = knees as fallback).
+        val footIdx = intArrayOf(17, 20, 13, 14)
+        for (i in footIdx) {
+            val f = j[i]
+            if (f[0].isFinite() && f[1].isFinite()) {
+                x1 = min(x1, f[0]); y1 = min(y1, f[1])
+                x2 = max(x2, f[0]); y2 = max(y2, f[1])
+            }
+        }
+
+        // Expand to include hands (right hand base 21, left hand base 42).
+        val handIdx = intArrayOf(21, 42)
+        for (i in handIdx) {
+            val hnd = j[i]
+            if (hnd[0].isFinite() && hnd[1].isFinite()) {
+                x1 = min(x1, hnd[0]); y1 = min(y1, hnd[1])
+                x2 = max(x2, hnd[0]); y2 = max(y2, hnd[1])
+            }
+        }
+
+        // Pad 10% on each side, clamp to image bounds.
+        val padX = (x2 - x1) * 0.10
+        val padY = (y2 - y1) * 0.10
+        x1 = max(0.0, x1 - padX); y1 = max(0.0, y1 - padY)
+        x2 = min(w.toDouble(), x2 + padX); y2 = min(h.toDouble(), y2 + padY)
+
+        return doubleArrayOf(x1 / w, y1 / h, x2 / w, y2 / h)
     }
 
     // Mirror a result computed on the flipped image back into the
@@ -380,14 +534,6 @@ class Pipeline(private val ctx: Context) {
         )
     }
 
-    private fun iou(a: DoubleArray, b: DoubleArray): Double {
-        val iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
-        val ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
-        val inter = iw * ih
-        val areaA = (a[2] - a[0]) * (a[3] - a[1]); val areaB = (b[2] - b[0]) * (b[3] - b[1])
-        return inter / max(1e-9, areaA + areaB - inter)
-    }
-
     private fun geometryReasons(box: DoubleArray, detections: List<Det>, selectedIndex: Int): List<String> {
         val bw = box[2] - box[0]; val bh = box[3] - box[1]; val area = bw * bh
         val out = mutableListOf<String>()
@@ -400,34 +546,10 @@ class Pipeline(private val ctx: Context) {
         return out
     }
 
-    private class GuardM(
+    internal class GuardM(
         val torso: Double, val shoulderTorso: Double, val hipTorso: Double,
         val center: DoubleArray, val coreInside: Int, val cornersInside: Int
     )
-
-    private fun guardMetrics(run: Run, box: DoubleArray, w: Int, h: Int): GuardM {
-        val s = min(w, h).toDouble()
-        fun p(i: Int) = doubleArrayOf(run.joints2d[i][0] / s, run.joints2d[i][1] / s)
-        val sm = doubleArrayOf((p(5)[0] + p(6)[0]) / 2, (p(5)[1] + p(6)[1]) / 2)
-        val hm = doubleArrayOf((p(9)[0] + p(10)[0]) / 2, (p(9)[1] + p(10)[1]) / 2)
-        val torso = hypot(sm[0] - hm[0], sm[1] - hm[1])
-        val shoulder = hypot(p(67)[0] - p(68)[0], p(67)[1] - p(68)[1])
-        val hip = hypot(p(9)[0] - p(10)[0], p(9)[1] - p(10)[1])
-        val core = intArrayOf(5, 6, 9, 10, 67, 68, 69)
-        val xs = core.map { p(it)[0] }; val ys = core.map { p(it)[1] }
-        val center = doubleArrayOf(
-            (xs.min() + xs.max()) / 2 * s / w, (ys.min() + ys.max()) / 2 * s / h
-        )
-        val coreInside = core.count {
-            run.joints2d[it][0] in box[0] * w..box[2] * w &&
-                run.joints2d[it][1] in box[1] * h..box[3] * h
-        }
-        val cornersInside = (run.rib.corners2d + run.pelvis.corners2d).count {
-            it[0] in 0.0..w.toDouble() && it[1] in 0.0..h.toDouble()
-        }
-        return GuardM(torso, shoulder / max(torso, 1e-6), hip / max(torso, 1e-6),
-            center, coreInside, cornersInside)
-    }
 
     private fun guardTrigger(run: Run, base: DoubleArray, fallback: Run, w: Int, h: Int): List<String> {
         val out = mutableListOf<String>()
@@ -450,23 +572,6 @@ class Pipeline(private val ctx: Context) {
             min(base[0], xs.min() - pad), min(base[1], ys.min() - pad),
             max(base[2], xs.max() + pad), max(base[3], ys.max() + pad)
         ).map { it.coerceIn(0.0, 1.0) }.toDoubleArray()
-    }
-
-    private fun guardScore(
-        name: String, box: DoubleArray, detScore: Double, run: Run, fm: GuardM, w: Int, h: Int
-    ): Double {
-        val m = guardMetrics(run, box, w, h)
-        var score = 0.6 * detScore + 1.4 * min(m.shoulderTorso, 0.7) + 1.1 * min(m.hipTorso, 0.4)
-        if (m.shoulderTorso < 0.18 && m.hipTorso < 0.18) score -= 1.2
-        score += if (m.torso in 0.10..0.80) 0.35 else -0.6
-        score += 0.45 * m.coreInside / 7 + 0.30 * m.cornersInside / 16
-        val bw = box[2] - box[0]; val bh = box[3] - box[1]
-        if (bw < 0.08 || bh < 0.12 || bw * bh < 0.025) score -= 2
-        if (name != "guard-fallback") {
-            val dc = hypot(m.center[0] - fm.center[0], m.center[1] - fm.center[1])
-            score -= 1.1 * min(dc, 0.6)
-        }
-        return score
     }
 
     private fun makeVariants(base: DoubleArray): List<Pair<String, DoubleArray>> {
@@ -627,7 +732,9 @@ class Pipeline(private val ctx: Context) {
 
     class NoPersonException : Exception("no person")
 
-    private fun detectAll(bmp: Bitmap): List<Det> {
+    // internal so MainActivity can list detected people for the
+    // person-selection UI (v2 accuracy feature).
+    internal fun detectAll(bmp: Bitmap): List<Det> {
         val found = mutableListOf<Det>()
         withSession("rtmdet_nano_person.onnx") { det ->
             val size = 320

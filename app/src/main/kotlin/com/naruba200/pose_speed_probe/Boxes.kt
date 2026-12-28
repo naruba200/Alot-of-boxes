@@ -227,6 +227,12 @@ object Boxes {
         // from that anchor toward the hips. Normal poses, where
         // the rib centre is already near the shoulders, are
         // untouched.
+        //
+        // ACCURACY IMPROVEMENT: also refuse the shift when the
+        // measured torso is implausibly short (shoulders nearly on
+        // top of hips) — that usually means the detector locked onto
+        // the wrong person or a partial body, and moving the ribcage
+        // would only make it worse.
         run {
             fun c2d(box: Box3D) = doubleArrayOf(
                 box.corners2d.map { it[0] }.average(),
@@ -243,9 +249,12 @@ object Boxes {
             val neck2 = joints2d[69]
             fun d2(a: DoubleArray, b: DoubleArray) = hypot(a[0] - b[0], a[1] - b[1])
             val anchor = if (d2(neck2, hip2) > d2(sho2, hip2)) neck2 else sho2
+            val torsoPx = d2(sho2, hip2)
             val ribC = c2d(rib)
             val anchorHip = d2(anchor, hip2)
-            if (anchorHip > 0.08 * min(imgW, imgH) &&
+            val minTorso = 0.10 * min(imgW, imgH)
+            if (torsoPx > minTorso &&
+                anchorHip > 0.08 * min(imgW, imgH) &&
                 d2(ribC, hip2) < 0.9 * d2(ribC, anchor)
             ) {
                 val target = doubleArrayOf(
@@ -388,7 +397,10 @@ object Boxes {
         val score = if (scoreIn.isFinite()) clamp(scoreIn, 0.0, 1.0) else 0.25
         val priors = doubleArrayOf(box.priorW, box.priorL, box.priorD)
         val currents = doubleArrayOf(box.widthM, box.lengthM, box.depthM)
-        val blendW = 0.10 + 0.75 * smoothstep(score, 0.05, 0.50)
+        // ACCURACY TUNE: blend more aggressively toward the physical
+        // prior as uncertainty grows, and start blending at lower
+        // uncertainty so borderline boxes get corrected sooner.
+        val blendW = 0.15 + 0.85 * smoothstep(score, 0.03, 0.45)
         val scales = DoubleArray(3)
         for (k in 0..2) {
             var sc = clamp(exp(blendW * ln(priors[k] / currents[k])), 0.82, 1.18)

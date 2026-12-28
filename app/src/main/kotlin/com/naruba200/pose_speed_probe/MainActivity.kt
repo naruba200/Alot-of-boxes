@@ -115,6 +115,10 @@ class MainActivity : Activity() {
     private var editingSavedFile: File? = null
     private var pendingGalleryBitmap: Bitmap? = null
     private var pose: PoseResult? = null
+    // Person selection (v2 accuracy): when multiple people are detected,
+    // the user picks which one gets boxes. Stored here until the full
+    // analysis runs.
+    private var pendingPersonBox: DoubleArray? = null
     private val boxes = arrayOfNulls<EditableBox>(2) // rib, pelvis
     private val autoBoxes = arrayOfNulls<EditableBox>(2)
     private val partVisible = booleanArrayOf(true, true, true)
@@ -990,20 +994,60 @@ class MainActivity : Activity() {
         loadDefaults()
         pose = null; boxes[0] = null; boxes[1] = null; editedJoints.clear()
         undoStack.clear(); redoStack.clear()
+        pendingPersonBox = null
         showProcessing(bmp)
         val gen = ++generation
+        // Step 1: fast person detection only (RTMDet). Full InstantHMR
+        // + mhr-body runs after the user picks a person (or automatically
+        // when there is just one detection).
         executor.execute {
             try {
-                val result = Pipeline(this).analyzeEnsemble(bmp)
+                val detections = Pipeline(this).detectAll(bmp)
                 runOnUiThread {
                     if (gen != generation) return@runOnUiThread
-                    pose = result
-                    boxes[0] = editable(result.rib); boxes[1] = editable(result.pelvis)
+                    if (detections.isEmpty()) {
+                        showError("Không tìm thấy người trong ảnh. Hãy chọn ảnh thấy rõ thân người hơn.")
+                    } else if (detections.size == 1) {
+                        pendingPersonBox = detections[0].box
+                        runFullAnalysis(bmp, detections[0].box, gen)
+                    } else {
+                        showPersonSelection(bmp, detections, gen)
+                    }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    if (gen == generation)
+                        showError("Ảnh này không đọc được. Hãy chọn ảnh khác.")
+                }
+            }
+        }
+    }
+
+    // Step 2: full InstantHMR + mhr-body + box derivation, with optional
+    // iterative refinement (second pass guided by the first result's
+    // boxes + joints to recover head/feet the detector may have cut off).
+    private fun runFullAnalysis(bmp: Bitmap, hintBox: DoubleArray, gen: Int) {
+        showProcessing(bmp)
+        executor.execute {
+            try {
+                val result1 = Pipeline(this).analyzeEnsemble(bmp, hintBox)
+                // Iterative refinement: expand the person box to include
+                // head/hands/feet, then re-run for a better fit.
+                val refinedBox = Pipeline(this).refinePersonBox(result1, bmp.width, bmp.height)
+                val result2 = Pipeline(this).analyzeEnsemble(bmp, refinedBox)
+                // Keep the result with lower uncertainty.
+                val unc1 = max(result1.rib.uncertainty, result1.pelvis.uncertainty)
+                val unc2 = max(result2.rib.uncertainty, result2.pelvis.uncertainty)
+                val finalResult = if (unc2 < unc1) result2 else result1
+                runOnUiThread {
+                    if (gen != generation) return@runOnUiThread
+                    pose = finalResult
+                    boxes[0] = editable(finalResult.rib); boxes[1] = editable(finalResult.pelvis)
                     autoBoxes[0] = boxes[0]?.copy(); autoBoxes[1] = boxes[1]?.copy()
                     warningText = when {
-                        result.pelvis.uncertainty >= 0.35 ->
+                        finalResult.pelvis.uncertainty >= 0.35 ->
                             "Hộp xương chậu chưa chắc chắn. Phần hông có thể đang bị che, bạn nên kiểm tra lại hoặc tự kéo hộp."
-                        result.rib.uncertainty >= 0.35 ->
+                        finalResult.rib.uncertainty >= 0.35 ->
                             "Chưa chắc chắn về hộp lồng ngực. Vai có thể đang bị che, bạn nên kiểm tra lại hoặc tự kéo hộp."
                         else -> null
                     }
@@ -1023,6 +1067,81 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    // Person selection UI (v2 accuracy): show each detected person as a
+    // thumbnail crop with confidence score; user picks which one gets
+    // boxes. Fixes the main multi-person failure mode.
+    private fun showPersonSelection(bmp: Bitmap, detections: List<Pipeline.Det>, gen: Int) {
+        currentScreen = "person_select"
+        val scroll = ScrollView(this).apply { setBackgroundColor(BG) }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(26), dp(18), dp(26))
+        }
+        root.addView(text("Chọn người", 20f, TEXT, true).apply {
+            setPadding(0, 0, 0, dp(16))
+        })
+        root.addView(text(
+            "Ảnh có ${detections.size} người được phát hiện. Chọn người bạn muốn vẽ hộp xương.",
+            14f, MUTED
+        ).apply { setLineSpacing(0f, 1.5f); setPadding(0, 0, 0, dp(20)) })
+        for ((i, det) in detections.withIndex()) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = bg(PANEL, 12, LINE)
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) }
+            }
+            // Thumbnail crop of the detected person.
+            val thumbSize = dp(96)
+            val personBmp = try {
+                val x1 = (det.box[0] * bmp.width).toInt().coerceIn(0, bmp.width - 1)
+                val y1 = (det.box[1] * bmp.height).toInt().coerceIn(0, bmp.height - 1)
+                val x2 = (det.box[2] * bmp.width).toInt().coerceIn(x1 + 1, bmp.width)
+                val y2 = (det.box[3] * bmp.height).toInt().coerceIn(y1 + 1, bmp.height)
+                Bitmap.createBitmap(bmp, x1, y1, x2 - x1, y2 - y1)
+            } catch (e: Throwable) {
+                null
+            }
+            val thumb = ImageView(this).apply {
+                if (personBmp != null) setImageBitmap(personBmp)
+                else setImageResource(android.R.drawable.ic_menu_report_image)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = LinearLayout.LayoutParams(thumbSize, thumbSize)
+            }
+            card.addView(thumb)
+            val info = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { leftMargin = dp(12) }
+            }
+            info.addView(text("Người ${i + 1}", 15f, TEXT, true))
+            info.addView(text("Độ tin cậy: ${(det.score * 100).toInt()}%", 13f, MUTED))
+            card.addView(info)
+            card.addView(primaryButton("Chọn", {
+                pendingPersonBox = det.box
+                runFullAnalysis(bmp, det.box, gen)
+            }).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(80), ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { leftMargin = dp(12) }
+            })
+            root.addView(card)
+        }
+        root.addView(secondaryButton("Dùng người lớn nhất (tự động)") {
+            val best = detections.maxByOrNull { it.score }!!
+            pendingPersonBox = best.box
+            runFullAnalysis(bmp, best.box, gen)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(20) }
+        })
+        scroll.addView(root)
+        showContent(scroll)
     }
 
     private fun editable(box: Box3D): EditableBox {
@@ -1388,12 +1507,12 @@ class MainActivity : Activity() {
                 host.addView(sliderRow("Độ ngửa", -180f, 180f, box.pitchDeg.toFloat(),
                     { "${it.roundToInt()}°" }) { v, done ->
                     if (done) pushUndoBeforeSlider()
-                    box.pitchDeg = v.toDouble(); box.recompute(); stage.invalidate()
+                    box.pitchDeg = v.toDouble(); applyAnatomicalConstraints(box); box.recompute(); stage.invalidate()
                 })
                 host.addView(sliderRow("Độ nghiêng", -180f, 180f, box.leanDeg.toFloat(),
                     { "${it.roundToInt()}°" }) { v, done ->
                     if (done) pushUndoBeforeSlider()
-                    box.leanDeg = v.toDouble(); box.recompute(); stage.invalidate()
+                    box.leanDeg = v.toDouble(); applyAnatomicalConstraints(box); box.recompute(); stage.invalidate()
                 })
             }
         }
@@ -1530,7 +1649,26 @@ class MainActivity : Activity() {
     private fun orbitBox(box: EditableBox, dYaw: Double, dPitch: Double) {
         box.yawDeg = wrap360(box.yawDeg + dYaw)
         box.pitchDeg = wrap360(box.pitchDeg + dPitch)
+        applyAnatomicalConstraints(box)
         box.recompute()
+    }
+
+    // Anatomical limits so a dragged box can't rotate into a physically
+    // impossible orientation (ribcage upside-down, pelvis on its side).
+    // Warnings are toasts; the change is still applied so artists can
+    // exaggerate poses when they want to.
+    private val PITCH_LIMIT = 85.0
+    private val LEAN_LIMIT = 45.0
+
+    private fun applyAnatomicalConstraints(box: EditableBox) {
+        var violated = false
+        if (box.pitchDeg > PITCH_LIMIT) { box.pitchDeg = PITCH_LIMIT; violated = true }
+        if (box.pitchDeg < -PITCH_LIMIT) { box.pitchDeg = -PITCH_LIMIT; violated = true }
+        if (box.leanDeg > LEAN_LIMIT) { box.leanDeg = LEAN_LIMIT; violated = true }
+        if (box.leanDeg < -LEAN_LIMIT) { box.leanDeg = -LEAN_LIMIT; violated = true }
+        if (violated) {
+            toast("Góc vượt quá giới hạn giải phẫu — hộp vẫn được áp dụng nhưng có thể không khớp thân hình người thật.")
+        }
     }
 
     private fun wrap360(deg: Double): Double {
