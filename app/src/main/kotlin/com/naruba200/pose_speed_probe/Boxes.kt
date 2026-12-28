@@ -218,6 +218,48 @@ object Boxes {
             PELVIS_VERTEX_RANGES, 0.45, 0.62, 1.04, 0.96
         )
 
+        // Collapsed-torso guard: when legs point at the camera and
+        // the torso is occluded, shoulder joints can land down by
+        // the pelvis, dragging the ribcage box onto the pelvis/tail
+        // (user screenshot 2026-12-25). If the rib centre sits
+        // closer to the hips than to the neck/shoulder anchor,
+        // shift the whole box so its centre lies 30% of the way
+        // from that anchor toward the hips. Normal poses, where
+        // the rib centre is already near the shoulders, are
+        // untouched.
+        run {
+            fun c2d(box: Box3D) = doubleArrayOf(
+                box.corners2d.map { it[0] }.average(),
+                box.corners2d.map { it[1] }.average()
+            )
+            val hip2 = doubleArrayOf(
+                (joints2d[9][0] + joints2d[10][0]) / 2,
+                (joints2d[9][1] + joints2d[10][1]) / 2
+            )
+            val sho2 = doubleArrayOf(
+                (joints2d[5][0] + joints2d[6][0]) / 2,
+                (joints2d[5][1] + joints2d[6][1]) / 2
+            )
+            val neck2 = joints2d[69]
+            fun d2(a: DoubleArray, b: DoubleArray) = hypot(a[0] - b[0], a[1] - b[1])
+            val anchor = if (d2(neck2, hip2) > d2(sho2, hip2)) neck2 else sho2
+            val ribC = c2d(rib)
+            val anchorHip = d2(anchor, hip2)
+            if (anchorHip > 0.08 * min(imgW, imgH) &&
+                d2(ribC, hip2) < 0.9 * d2(ribC, anchor)
+            ) {
+                val target = doubleArrayOf(
+                    anchor[0] + 0.30 * (hip2[0] - anchor[0]),
+                    anchor[1] + 0.30 * (hip2[1] - anchor[1])
+                )
+                val dxPx = target[0] - ribC[0]; val dyPx = target[1] - ribC[1]
+                val z = rib.cornersCam.map { it.z }.average().coerceAtLeast(0.05)
+                val shift = Vec3(dxPx * z / focal, dyPx * z / focal, 0.0)
+                rib.cornersCam = rib.cornersCam.map { it + shift }.toTypedArray()
+                rib.corners2d = rib.cornersCam.map { project(it) }.toTypedArray()
+            }
+        }
+
         // Uncertainty (single-run base score, spec 7.3)
         fun dist2d(a: Int, b: Int) = hypot(joints2d[a][0] - joints2d[b][0], joints2d[a][1] - joints2d[b][1])
         val sm = doubleArrayOf((joints2d[5][0] + joints2d[6][0]) / 2, (joints2d[5][1] + joints2d[6][1]) / 2)

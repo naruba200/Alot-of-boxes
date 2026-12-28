@@ -70,14 +70,19 @@ class MainActivity : Activity() {
         val WARN_TEXT = Color.parseColor("#F3D9A4")
         val PALETTE = intArrayOf(
             Color.parseColor("#8FC8FF"), Color.parseColor("#E04A3A"),
-            Color.parseColor("#E8B34B"), Color.parseColor("#7FC97F"),
+            Color.parseColor("#7FC97F"),
             Color.parseColor("#C792EA"), Color.parseColor("#F2EFE9")
         )
         val PART_NAMES = arrayOf("Khung xương", "Hộp ngực", "Hộp chậu")
         // Joints the user can drag by hand (v2). Fingers and toes are
         // excluded: they crowd together and do not move the boxes.
+        // 67/68 (left/right acromion) are deliberately excluded:
+        // they are not in SKELETON_EDGES, so their draggable dots
+        // floated unconnected far from the shoulders whenever the
+        // model placed the acromia wide. Shoulders 5/6 remain
+        // draggable and drive the same box derivation.
         val CORE_JOINTS = intArrayOf(
-            0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 41, 62, 67, 68, 69
+            0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 41, 62, 69
         )
         val FACTORY_COLORS = intArrayOf(Color.parseColor("#E8E3D8"), BLUE, BLUE)
         const val FACTORY_LINE_WIDTH = 2.5f
@@ -99,7 +104,12 @@ class MainActivity : Activity() {
     private var bitmap: Bitmap? = null
     private var rawBitmap: Bitmap? = null
     private var filterId = Filters.NONE
-    private var gridOn = false
+    private var gridMode = 0 // 0 off,1 thirds+head,2 thirds,3 golden,4 4x4,5 head,6 diagonal,7 safe
+    private var spineOn = true
+    private var centreOn = true
+    private var centreDashed = true
+    private var spineThickness = 1f
+    private var spineAlpha = 0.9f
     private var flipParityH = false
     private var flipParityV = false
     private var editingSavedFile: File? = null
@@ -110,6 +120,9 @@ class MainActivity : Activity() {
     private val partVisible = booleanArrayOf(true, true, true)
     private val partColor = intArrayOf(Color.parseColor("#E8E3D8"), BLUE, BLUE)
     private var selectedPart = 1
+    // Editing handles only. Tap outside the selected box hides them
+    // for an unobstructed view; tapping a box brings them back.
+    private var handlesVisible = true
     private var lineWidth = 2.5f
     private var overlayAlpha = 1f
     private val partLineWidth = floatArrayOf(2.5f,2.5f,2.5f)
@@ -123,7 +136,11 @@ class MainActivity : Activity() {
     private lateinit var stage: StageView
     private var controlsHost: LinearLayout? = null
     private var footerHost: LinearLayout? = null
-    private var footerPanel = "parts"
+    private var controlsScroll: ScrollView? = null
+    // Toolbox starts closed: the image gets the height until a
+    // footer icon is tapped. Tapping the same icon closes it.
+    private var panelHidden = true
+    private var footerPanel = ""
     private var currentScreen = "home"
     private val backStack = ArrayDeque<() -> Unit>()
     private fun pushBack(action: () -> Unit) { backStack.addLast(action) }
@@ -158,6 +175,16 @@ class MainActivity : Activity() {
         var shiftPxY = 0.0
 
         val corners = DoubleArray(16) // projected, image px
+        // Projected 3D midpoints of the visible face's top and
+        // bottom edges: the centre line down the middle of the box.
+        // Stored as x1, y1, x2, y2 in image px, recomputed with the
+        // corners so it follows yaw/pitch/lean in perspective.
+        val centreLine = DoubleArray(4)
+        // Back-face top/bottom midpoints (spine anchors) and the
+        // projected anterior direction, image px.
+        val spineTop = DoubleArray(2)
+        val spineBottom = DoubleArray(2)
+        val anteriorDir = DoubleArray(2)
         var anteriorZ = 0.0
         var farCorner = 0
 
@@ -238,9 +265,12 @@ class MainActivity : Activity() {
             center *= 1.0 / 8
             val depth = max(center.z, 0.05)
             val shift = Vec3(shiftPxX * depth / focal, shiftPxY * depth / focal, 0.0)
-            var farZ = Double.NEGATIVE_INFINITY
-            for (i in 0 until 8) {
-                val rel = baseCornersCam[i] - center
+            // One transform for corners and centre-line endpoints:
+            // take a base camera-space point, express it in the
+            // box frame, apply the edit rotations/scales/shift,
+            // then project with the same focal length.
+            fun project(basePoint: Vec3): Pair<Double, Double> {
+                val rel = basePoint - center
                 val local = Vec3(
                     rel.dot(baseAxes.lateral) * widthScale,
                     rel.dot(baseAxes.down) * lengthScale,
@@ -248,10 +278,46 @@ class MainActivity : Activity() {
                 )
                 val p = center + shift + lateral * local.x + down * local.y + anterior * local.z
                 val z = max(p.z, 0.05)
-                corners[i * 2] = focal * p.x / z + cx
-                corners[i * 2 + 1] = focal * p.y / z + cy
+                return Pair(focal * p.x / z + cx, focal * p.y / z + cy)
+            }
+            var farZ = Double.NEGATIVE_INFINITY
+            for (i in 0 until 8) {
+                val (px, py) = project(baseCornersCam[i])
+                corners[i * 2] = px
+                corners[i * 2 + 1] = py
+                // Far-corner test needs camera depth, not pixels.
+                val rel = baseCornersCam[i] - center
+                val local = Vec3(
+                    rel.dot(baseAxes.lateral) * widthScale,
+                    rel.dot(baseAxes.down) * lengthScale,
+                    rel.dot(baseAxes.anterior)
+                )
+                val p = center + shift + lateral * local.x + down * local.y + anterior * local.z
                 if (p.z > farZ) { farZ = p.z; farCorner = i }
             }
+            // Centre line on the FRONT face (0,1,5,4) always: it
+            // rotates with the box. When the person turns away the
+            // front face is hidden and the renderer dashes it.
+            // Endpoints are true 3D edge midpoints projected, not
+            // 2D midpoints, so perspective holds as the box turns.
+            fun midpoint(a: Int, b: Int) =
+                (baseCornersCam[a] + baseCornersCam[b]) * 0.5
+            val topMid = project(midpoint(0, 1))
+            val bottomMid = project(midpoint(4, 5))
+            centreLine[0] = topMid.first; centreLine[1] = topMid.second
+            centreLine[2] = bottomMid.first; centreLine[3] = bottomMid.second
+            // Spine anchors: back-face (2,3,7,6) top/bottom mids.
+            val sTop = project(midpoint(2, 3))
+            val sBot = project(midpoint(6, 7))
+            spineTop[0] = sTop.first; spineTop[1] = sTop.second
+            spineBottom[0] = sBot.first; spineBottom[1] = sBot.second
+            // Projected anterior (toward belly) direction: project
+            // centre and centre+anterior in edited frame.
+            val cProj = project(center)
+            val aBase = center + baseAxes.anterior * 0.1
+            val aProj = project(aBase)
+            anteriorDir[0] = aProj.first - cProj.first
+            anteriorDir[1] = aProj.second - cProj.second
         }
     }
 
@@ -308,6 +374,13 @@ class MainActivity : Activity() {
         undoStack.addLast(snapshot())
         while (undoStack.size > 60) undoStack.removeFirst()
         redoStack.clear()
+    }
+
+    // Shared by the Hoàn tác button and the two-finger tap gesture.
+    private fun performUndo() {
+        if (undoStack.isEmpty()) return
+        redoStack.addLast(snapshot())
+        restore(undoStack.removeLast())
     }
 
     // targetSdk 36 forces edge-to-edge on Android 15+: without insets the
@@ -555,7 +628,7 @@ class MainActivity : Activity() {
             14.5f, MUTED
         ).apply { setLineSpacing(0f, 1.55f) })
         root.addView(text(
-            "Bản 2.3.0: nhấn giữ ảnh đã lưu để sửa hoặc xóa, quay lại đúng màn hình trước, thanh công cụ dưới tối giản thành biểu tượng.",
+            "Bản 2.6.0: xương sống hình trụ nối hai hộp, đường giữa mặt trước (nét đứt khi quay lưng), thêm lưới tỉ lệ và bộ lọc bóng/nếp gấp.",
             13f, MUTED
         ).apply {
             setLineSpacing(0f, 1.5f)
@@ -911,7 +984,7 @@ class MainActivity : Activity() {
         bitmap = bmp
         rawBitmap = bmp
         filterId = Filters.NONE
-        gridOn = false
+        gridMode = 0
         flipParityH = false; flipParityV = false
         editingSavedFile = null
         loadDefaults()
@@ -934,6 +1007,7 @@ class MainActivity : Activity() {
                             "Chưa chắc chắn về hộp lồng ngực. Vai có thể đang bị che, bạn nên kiểm tra lại hoặc tự kéo hộp."
                         else -> null
                     }
+                    panelHidden = true; footerPanel = ""
                     showResult()
                     toast("Đã gắn khung xương và hai hộp")
                 }
@@ -977,11 +1051,10 @@ class MainActivity : Activity() {
         root.addView(topBar("Ảnh tham khảo", { goBack() }, listOf(flipHBtn, flipVBtn, saveBtn)))
 
         stage = StageView(this)
-        val bmp = bitmap!!
-        val screenH = resources.displayMetrics.heightPixels
-        val stageH = min((screenH * 0.52).roundToInt(), dp(560))
+        // Weighted so hiding the panel (double-tap a footer icon)
+        // gives the freed height to the image.
         stage.layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, stageH
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.35f
         )
         root.addView(stage)
 
@@ -1010,20 +1083,24 @@ class MainActivity : Activity() {
         }
 
         val scroll = ScrollView(this).apply {
+            // Capped height: the panel is a toolbox strip, not half
+            // the screen. Longer panels scroll inside it.
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(248)
             )
+            visibility = if (panelHidden) View.GONE else View.VISIBLE
         }
+        controlsScroll = scroll
         controlsHost = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(20))
+            setPadding(dp(14), dp(10), dp(14), dp(14))
         }
         scroll.addView(controlsHost)
         root.addView(scroll)
         footerHost = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(14), dp(6), dp(14), dp(10))
+            setPadding(dp(10), dp(3), dp(10), dp(5))
             setBackgroundColor(BG)
         }
         root.addView(footerHost)
@@ -1048,14 +1125,29 @@ class MainActivity : Activity() {
             )
             for ((id, glyph, desc) in tabs) {
                 footer.addView(Button(this).apply {
-                    text = glyph; textSize = 20f; isAllCaps = false
-                    setTextColor(if (footerPanel == id) TEXT else MUTED)
-                    background = bg(if (footerPanel == id) PANEL_PRESS else PANEL, 12,
-                        if (footerPanel == id) TEXT else LINE)
-                    contentDescription = desc + if (footerPanel == id) ", đang chọn" else ""
-                    layoutParams = LinearLayout.LayoutParams(dp(56), dp(52))
-                        .apply { leftMargin = dp(6); rightMargin = dp(6) }
-                    setOnClickListener { footerPanel = id; refreshControls() }
+                    text = glyph; textSize = 16f; isAllCaps = false
+                    minWidth = 0; minHeight = 0
+                    setPadding(0, 0, 0, 0)
+                    setTextColor(if (footerPanel == id && !panelHidden) TEXT else MUTED)
+                    background = bg(if (footerPanel == id && !panelHidden) PANEL_PRESS else PANEL, 10,
+                        if (footerPanel == id && !panelHidden) TEXT else LINE)
+                    contentDescription = desc + ", chạm để mở, chạm lại để đóng"
+                    layoutParams = LinearLayout.LayoutParams(dp(48), dp(40))
+                        .apply { leftMargin = dp(4); rightMargin = dp(4) }
+                    setOnClickListener {
+                        // Tap opens that panel; tapping the same
+                        // icon again closes the toolbox entirely.
+                        if (!panelHidden && footerPanel == id) {
+                            panelHidden = true
+                            footerPanel = ""
+                        } else {
+                            footerPanel = id
+                            panelHidden = false
+                        }
+                        controlsScroll?.visibility =
+                            if (panelHidden) View.GONE else View.VISIBLE
+                        refreshControls()
+                    }
                 })
             }
         }
@@ -1133,6 +1225,32 @@ class MainActivity : Activity() {
             colorRow.addView(swatch)
         }
         host.addView(colorRow)
+        val spineRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+        spineRow.addView(chip("Xương sống", spineOn) {
+            spineOn = !spineOn; stage.invalidate(); refreshControls()
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) } })
+        spineRow.addView(chip("Đường giữa", centreOn) {
+            centreOn = !centreOn; stage.invalidate(); refreshControls()
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) } })
+        spineRow.addView(chip("Đứt khi quay lưng", centreDashed) {
+            centreDashed = !centreDashed; stage.invalidate(); refreshControls()
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+        host.addView(spineRow)
+        if (spineOn) {
+            host.addView(sliderRow("Dày xương sống", 0.4f, 2.5f, spineThickness,
+                { String.format("%.1f", it) }) { v, _ ->
+                spineThickness = v; stage.invalidate()
+            })
+            host.addView(sliderRow("Đậm xương sống", 20f, 100f, spineAlpha * 100,
+                { "${it.roundToInt()}%" }) { v, _ ->
+                spineAlpha = v / 100f; stage.invalidate()
+            })
+        }
 
         }
         if (footerPanel == "filters") {
@@ -1182,14 +1300,24 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(12) }
         }
-        viewRow.addView(chip("Lưới tỉ lệ", gridOn) {
-            gridOn = !gridOn
-            stage.invalidate()
-            refreshControls()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        host.addView(viewRow)
+        host.addView(text("Lưới tỉ lệ", 13f, MUTED).apply { setPadding(0, dp(4), 0, dp(8)) })
+        val gridScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val gridRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val gridNames = listOf("Tắt lưới", "Chia ba + đầu", "Chia ba", "Tỉ lệ vàng",
+            "Lưới 4×4", "Theo đầu", "Đường chéo", "Khung an toàn")
+        for ((mode, label) in gridNames.withIndex()) {
+            gridRow.addView(chip(label, gridMode == mode) {
+                gridMode = mode; stage.invalidate(); refreshControls()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(8) }
+            })
+        }
+        gridScroll.addView(gridRow)
+        host.addView(gridScroll)
         if (editedJoints.isNotEmpty()) {
             host.addView(secondaryButton("Tạo lại hộp bằng mô hình (giữ khớp đã sửa)") {
                 regenerateFromEditedJoints()
@@ -1229,7 +1357,7 @@ class MainActivity : Activity() {
             if (selectedPart == 0)
                 "Đang chọn: Khung xương. Kéo một khớp tròn để sửa vị trí, hai hộp sẽ tính lại theo khớp mới. Chọn hộp ngực hoặc hộp chậu để chỉnh kích cỡ và góc."
             else
-                "Đang chỉnh: $selName: kéo hộp để di chuyển, kéo góc trắng để đổi kích cỡ, nút ↻ Xoay ở trên để xoay ngang, nút ↕ Ngửa ở bên phải để ngửa hộp.",
+                "Đang chỉnh: $selName: kéo hộp để di chuyển, kéo góc trắng trái/phải để đổi bề ngang, lên/xuống để đổi chiều dài, nút ↻ Xoay ở trên để xoay ngang, nút ↕ Ngửa ở bên phải để ngửa hộp, nút ⟲ Nghiêng ở bên trái kéo ngang để xoay nghiêng. Chạm ngoài hộp để ẩn các nút, chạm vào hộp để hiện lại. Chạm hai ngón để hoàn tác.",
             13f, MUTED
         ).apply { setPadding(0, dp(10), 0, dp(2)) })
 
@@ -1293,10 +1421,7 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(14) }
         }
         tools.addView(secondaryButton("↩ Hoàn tác") {
-            if (undoStack.isNotEmpty()) {
-                redoStack.addLast(snapshot())
-                restore(undoStack.removeLast())
-            }
+            performUndo()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             isEnabled = undoStack.isNotEmpty(); alpha = if (isEnabled) 1f else 0.35f
@@ -1625,7 +1750,8 @@ class MainActivity : Activity() {
         fun Y(y: Double) = oy + y.toFloat() * scale
         val alphaMul = partAlpha[0]
 
-        if (gridOn) drawProportionGrid(canvas, scale, ox, oy, bmp.width, bmp.height, p)
+        if (gridMode != 0) drawProportionGrid(canvas, scale, ox, oy, bmp.width, bmp.height, p)
+        if (spineOn) drawSpine(canvas, scale, ox, oy, lw)
 
         if (partVisible[0]) {
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1635,13 +1761,33 @@ class MainActivity : Activity() {
                 style = Paint.Style.STROKE
                 strokeCap = Paint.Cap.ROUND
             }
+            // Only joints that belong to a drawn bone get a dot.
+            // Drawing all 70 also showed face/toe/hand-tip points
+            // floating on feet and outside the frame as stray dots.
+            val margin = min(bmp.width, bmp.height) * 0.02
+            fun usable(j: DoubleArray) = j[0].isFinite() && j[1].isFinite() &&
+                j[0] >= -margin && j[0] <= bmp.width + margin &&
+                j[1] >= -margin && j[1] <= bmp.height + margin
+            val maxBone = max(bmp.width, bmp.height) * 0.85
+            val dotted = HashSet<Int>()
             for (e in Boxes.SKELETON_EDGES) {
                 val a = p.joints2d[e[0]]; val b = p.joints2d[e[1]]
+                if (!usable(a) || !usable(b)) continue
+                if (hypot(a[0] - b[0], a[1] - b[1]) > maxBone) continue
                 canvas.drawLine(X(a[0]), Y(a[1]), X(b[0]), Y(b[1]), paint)
+                dotted.add(e[0]); dotted.add(e[1])
             }
             paint.style = Paint.Style.FILL
             val r = max(2f * scale, lw)
-            for (j in p.joints2d) canvas.drawCircle(X(j[0]), Y(j[1]), r, paint)
+            val drawn = ArrayList<DoubleArray>()
+            for (i in dotted) {
+                val j = p.joints2d[i]
+                // Skip near-duplicate dots (wrist/hand-base pairs
+                // often land on the same pixel).
+                if (drawn.any { hypot(it[0] - j[0], it[1] - j[1]) < 3.0 }) continue
+                drawn.add(j)
+                canvas.drawCircle(X(j[0]), Y(j[1]), r, paint)
+            }
             if (!forExport && selectedPart == 0) {
                 // Draggable core joints get a white ring so the touch
                 // targets read clearly over the photo.
@@ -1654,6 +1800,7 @@ class MainActivity : Activity() {
                 }
                 for (i in CORE_JOINTS) {
                     val j = p.joints2d[i]
+                    if (!usable(j)) continue
                     canvas.drawCircle(X(j[0]), Y(j[1]), dp(7).toFloat(), fill)
                     canvas.drawCircle(X(j[0]), Y(j[1]), dp(7).toFloat(), ring)
                 }
@@ -1695,8 +1842,18 @@ class MainActivity : Activity() {
             side.filter { box.farCorner !in it }.forEach { edge(it, sidePaint) }
             side.filter { box.farCorner in it }.forEach { edge(it, hiddenPaint) }
             visibleFace.forEach { edge(it, solidPaint) }
+            // Front-face centre line, rotating with the box. When
+            // the front faces away it is hidden: dashed if that
+            // toolbox option is on, otherwise not drawn.
+            if (centreOn && (frontVisible || centreDashed)) {
+                canvas.drawLine(
+                    X(box.centreLine[0]), Y(box.centreLine[1]),
+                    X(box.centreLine[2]), Y(box.centreLine[3]),
+                    paintFor(0.90f, 0.85f, !frontVisible)
+                )
+            }
 
-            if (!forExport && selectedPart == bi + 1) {
+            if (!forExport && handlesVisible && selectedPart == bi + 1) {
                 val selPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     this.color = Color.WHITE
                     alpha = (255 * 0.8f).roundToInt()
@@ -1715,11 +1872,13 @@ class MainActivity : Activity() {
                 val resize = stage.resizeHandlePos(box)
                 val rotate = stage.rotateHandlePos(box)
                 val tilt = stage.tiltHandlePos(box)
+                val lean = stage.leanHandlePos(box)
                 canvas.drawCircle(resize.x, resize.y, hr, handleFill)
                 canvas.drawCircle(resize.x, resize.y, hr, handleStroke)
                 val c = stage.toScreen(box.center())
                 canvas.drawLine(c.x, c.y, rotate.x, rotate.y, handleStroke)
                 canvas.drawLine(c.x, c.y, tilt.x, tilt.y, handleStroke)
+                canvas.drawLine(c.x, c.y, lean.x, lean.y, handleStroke)
                 val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     setColor(BG); textAlign = Paint.Align.CENTER; textSize = dp(15).toFloat(); isFakeBoldText = true
                 }
@@ -1730,12 +1889,92 @@ class MainActivity : Activity() {
                 canvas.drawCircle(rotate.x, rotate.y, hr + dp(3), handleFill)
                 canvas.drawCircle(rotate.x, rotate.y, hr + dp(3), handleStroke)
                 canvas.drawText("↻", rotate.x, rotate.y + dp(5), iconPaint)
-                canvas.drawText("Xoay", rotate.x, rotate.y - hr - dp(6), labelPaint)
+                // Label flips below the icon near the stage top so
+                // the anti-overlap clamp never clips it off-screen.
+                val rotateLabelY = if (rotate.y < dp(56)) rotate.y + hr + dp(18)
+                    else rotate.y - hr - dp(6)
+                canvas.drawText("Xoay", rotate.x, rotateLabelY, labelPaint)
                 canvas.drawCircle(tilt.x, tilt.y, hr + dp(3), handleFill)
                 canvas.drawCircle(tilt.x, tilt.y, hr + dp(3), handleStroke)
                 canvas.drawText("↕", tilt.x, tilt.y + dp(5), iconPaint)
-                canvas.drawText("Ngửa", tilt.x, tilt.y - hr - dp(6), labelPaint)
+                val tiltLabelY = if (tilt.y < dp(56)) tilt.y + hr + dp(18)
+                    else tilt.y - hr - dp(6)
+                canvas.drawText("Ngửa", tilt.x, tiltLabelY, labelPaint)
+                canvas.drawCircle(lean.x, lean.y, hr + dp(3), handleFill)
+                canvas.drawCircle(lean.x, lean.y, hr + dp(3), handleStroke)
+                canvas.drawText("⟲", lean.x, lean.y + dp(5), iconPaint)
+                val leanLabelY = if (lean.y < dp(56)) lean.y + hr + dp(18)
+                    else lean.y - hr - dp(6)
+                canvas.drawText("Nghiêng", lean.x, leanLabelY, labelPaint)
             }
+        }
+    }
+
+
+    // Spine cylinder: back-face centre of rib box to back-face
+    // centre of pelvis box, extended inside both boxes (fainter
+    // there, solid in the gap). The gap segment bows toward the
+    // belly (anterior), so the back reads concave like PoseMyArt.
+    // Colour follows the rib box colour, never a separate yellow.
+    private fun drawSpine(canvas: Canvas, scale: Float, ox: Float, oy: Float, lw: Float) {
+        val rib = boxes[0] ?: return
+        val pel = boxes[1] ?: return
+        if (!partVisible[1] && !partVisible[2]) return
+        fun X(x: Double) = ox + x.toFloat() * scale
+        fun Y(y: Double) = oy + y.toFloat() * scale
+        val color = partColor[1]
+        val thick = max(2f, lw * 2.2f * spineThickness)
+        fun paint(alphaMul: Float, w: Float) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            alpha = (255 * spineAlpha * alphaMul).roundToInt().coerceIn(0, 255)
+            strokeWidth = w
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        // Inside-box segments, fainter.
+        canvas.drawLine(X(rib.spineTop[0]), Y(rib.spineTop[1]),
+            X(rib.spineBottom[0]), Y(rib.spineBottom[1]), paint(0.45f, thick))
+        canvas.drawLine(X(pel.spineTop[0]), Y(pel.spineTop[1]),
+            X(pel.spineBottom[0]), Y(pel.spineBottom[1]), paint(0.45f, thick))
+        // Gap segment: cubic bowed toward anterior (belly).
+        val x1 = X(rib.spineBottom[0]); val y1 = Y(rib.spineBottom[1])
+        val x2 = X(pel.spineTop[0]); val y2 = Y(pel.spineTop[1])
+        val gap = hypot(x2 - x1, y2 - y1)
+        var ax = ((rib.anteriorDir[0] + pel.anteriorDir[0]) / 2).toFloat() * scale
+        var ay = ((rib.anteriorDir[1] + pel.anteriorDir[1]) / 2).toFloat() * scale
+        val aLen = hypot(ax, ay)
+        if (aLen > 0.01f) { ax /= aLen; ay /= aLen } else { ax = 0f; ay = 0f }
+        val bow = gap * 0.28f
+        val path = android.graphics.Path().apply {
+            moveTo(x1, y1)
+            cubicTo(x1 + (x2 - x1) * 0.25f + ax * bow, y1 + (y2 - y1) * 0.25f + ay * bow,
+                x1 + (x2 - x1) * 0.75f + ax * bow, y1 + (y2 - y1) * 0.75f + ay * bow,
+                x2, y2)
+        }
+        canvas.drawPath(path, paint(1f, thick))
+        // Cylinder side shading: thinner lighter core line.
+        canvas.drawPath(path, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = Color.WHITE
+            alpha = (110 * spineAlpha).roundToInt().coerceIn(0, 255)
+            strokeWidth = max(1f, thick * 0.32f)
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        })
+        // Sparse vertebra rings across the gap segment.
+        val ringPaint = paint(0.85f, max(1f, thick * 0.28f))
+        val pm = android.graphics.PathMeasure(path, false)
+        val pos = FloatArray(2); val tan = FloatArray(2)
+        var d = pm.length * 0.22f
+        while (d < pm.length * 0.85f) {
+            if (pm.getPosTan(d, pos, tan)) {
+                val tLen = max(hypot(tan[0], tan[1]), 0.01f)
+                val nx = -tan[1] / tLen; val ny = tan[0] / tLen
+                val r = thick * 0.62f
+                canvas.drawLine(pos[0] - nx * r, pos[1] - ny * r,
+                    pos[0] + nx * r, pos[1] + ny * r, ringPaint)
+            }
+            d += max(pm.length * 0.24f, thick * 2.2f)
         }
     }
 
@@ -1755,12 +1994,28 @@ class MainActivity : Activity() {
             style = Paint.Style.STROKE
         }
         val faint = Paint(line).apply { alpha = 55 }
-        for (i in 1..2) {
-            canvas.drawLine(X(imgW * i / 3.0), Y(0.0), X(imgW * i / 3.0), Y(imgH.toDouble()), faint)
-            canvas.drawLine(X(0.0), Y(imgH * i / 3.0), X(imgW.toDouble()), Y(imgH * i / 3.0), faint)
+        fun vline(fx: Double, paint: Paint = faint) =
+            canvas.drawLine(X(imgW * fx), Y(0.0), X(imgW * fx), Y(imgH.toDouble()), paint)
+        fun hline(fy: Double, paint: Paint = faint) =
+            canvas.drawLine(X(0.0), Y(imgH * fy), X(imgW.toDouble()), Y(imgH * fy), paint)
+        when (gridMode) {
+            1, 2 -> { for (i in 1..2) { vline(i / 3.0); hline(i / 3.0) } }
+            3 -> { vline(0.382); vline(0.618); hline(0.382); hline(0.618) }
+            4 -> { for (i in 1..3) { vline(i / 4.0); hline(i / 4.0) } }
+            6 -> {
+                canvas.drawLine(X(0.0), Y(0.0), X(imgW.toDouble()), Y(imgH.toDouble()), faint)
+                canvas.drawLine(X(imgW.toDouble()), Y(0.0), X(0.0), Y(imgH.toDouble()), faint)
+                vline(0.5); hline(0.5)
+            }
+            7 -> {
+                val m = 0.06
+                canvas.drawRect(X(imgW * m).toFloat(), Y(imgH * m).toFloat(),
+                    X(imgW * (1 - m)).toFloat(), Y(imgH * (1 - m)).toFloat(), faint)
+                vline(0.5, line); hline(0.5, line)
+            }
         }
-        // Centre lines slightly stronger.
-        canvas.drawLine(X(imgW / 2.0), Y(0.0), X(imgW / 2.0), Y(imgH.toDouble()), line)
+        if (gridMode == 1 || gridMode == 2) vline(0.5, line)
+        if (gridMode != 1 && gridMode != 5) return
         val nose = p.joints2d[0]; val neck = p.joints2d[69]
         val headH = max(hypot(nose[0] - neck[0], nose[1] - neck[1]) * 1.9, 12.0)
         val crownY = nose[1] - headH * 0.55
@@ -1821,7 +2076,13 @@ class MainActivity : Activity() {
             if (stateJson != null) stateFileFor(target).writeText(stateJson)
             runOnUiThread {
                 editingSavedFile = target
-                toast("Đã lưu ảnh kết quả. Mở lại trong Ảnh đã lưu để sửa tiếp.")
+                toast("Đã lưu ảnh kết quả")
+                // Go straight to the saved-images screen once the
+                // files are written; Back returns to this editor.
+                if (currentScreen == "result") {
+                    pushBack { showResult() }
+                    showSaved()
+                }
             }
         }
     }
@@ -1857,7 +2118,11 @@ class MainActivity : Activity() {
         return JSONObject()
             .put("version", 2)
             .put("imageW", raw.width).put("imageH", raw.height)
-            .put("filter", filterId).put("grid", gridOn)
+            .put("filter", filterId).put("grid", gridMode != 0).put("gridMode", gridMode)
+            .put("spineOn", spineOn).put("centreOn", centreOn)
+            .put("centreDashed", centreDashed)
+            .put("spineThickness", spineThickness.toDouble())
+            .put("spineAlpha", spineAlpha.toDouble())
             .put("flipH", flipParityH).put("flipV", flipParityV)
             .put("selectedPart", selectedPart)
             .put("visible", JSONArray(partVisible.toList()))
@@ -2303,7 +2568,12 @@ class MainActivity : Activity() {
             }
             rawBitmap = src
             filterId = root.optString("filter", Filters.NONE)
-            gridOn = root.optBoolean("grid", false)
+gridMode = root.optInt("gridMode", if (root.optBoolean("grid", false)) 1 else 0)
+            spineOn = root.optBoolean("spineOn", true)
+            centreOn = root.optBoolean("centreOn", true)
+            centreDashed = root.optBoolean("centreDashed", true)
+            spineThickness = root.optDouble("spineThickness", 1.0).toFloat()
+            spineAlpha = root.optDouble("spineAlpha", 0.9).toFloat()
             flipParityH = root.optBoolean("flipH", false)
             flipParityV = root.optBoolean("flipV", false)
             selectedPart = root.optInt("selectedPart", 1).coerceIn(0, 2)
@@ -2313,7 +2583,8 @@ class MainActivity : Activity() {
             }
             val colors = root.optJSONArray("colors")
             if (colors != null) for (i in 0..2) {
-                partColor[i] = colors.optInt(i, partColor[i])
+                val savedColor = colors.optInt(i, partColor[i])
+                partColor[i] = if (savedColor == Color.parseColor("#E8B34B")) BLUE else savedColor
             }
             val widths = root.optJSONArray("partWidths")
             if (widths != null) for (i in 0..2) {
@@ -2340,6 +2611,7 @@ class MainActivity : Activity() {
             editingSavedFile = file
             fromShare = false
             applyFilter()
+            panelHidden = true; footerPanel = ""
             showResult()
             toast("Đã mở lại ảnh đã lưu để sửa tiếp")
         } catch (e: Throwable) {
@@ -2484,11 +2756,26 @@ class MainActivity : Activity() {
         private var zoom = 1f
         private var panX = 0f
         private var panY = 0f
-        private var dragMode = 0 // 0 none, 1 move, 2 resize, 3 rotate, 4 pan, 5 tilt, 6 joint
+        private var dragMode = 0 // 0 none, 1 move, 2 resize, 3 rotate, 4 pan, 5 tilt, 6 joint, 7 lean
         private var dragJoint = -1
         private var lastX = 0f; private var lastY = 0f
         private var lastAngle = 0.0
         private var dragSnapshot: Snapshot? = null
+        // Tap tracking for hide/show handles: a short touch that
+        // starts outside every box hides the icons; a touch that
+        // starts on a box shows them again. Drags (pan/move) do
+        // not toggle, so zooming around never hides them by accident.
+        private var downX = 0f; private var downY = 0f
+        private var downOutsideBox = false
+        // Two-finger tap = undo. Candidate only when both fingers
+        // land near-simultaneously, lift quickly, and neither the
+        // centroid nor the finger span moves much, so pinch zoom
+        // and two-finger pan never trigger it.
+        private var firstDownAt = 0L
+        private var twoFingerCandidate = false
+        private var twoFingerStartX = 0f; private var twoFingerStartY = 0f
+        private var twoFingerStartSpan = 0f
+        private var twoFingerStartZoom = 1f
 
         private val scaleDetector = ScaleGestureDetector(ctx,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -2523,31 +2810,86 @@ class MainActivity : Activity() {
             return PointF((x - ox) / s, (y - oy) / s)
         }
 
-        fun resizeHandlePos(box: EditableBox): PointF =
-            toScreen(PointF(box.corners[10].toFloat(), box.corners[11].toFloat()))
-
-        fun rotateHandlePos(box: EditableBox): PointF {
-            val c = toScreen(box.center())
-            val top = toScreen(PointF(
-                ((box.corners[0] + box.corners[2]) / 2).toFloat(),
-                ((box.corners[1] + box.corners[3]) / 2).toFloat()
-            ))
-            var dx = top.x - c.x; var dy = top.y - c.y
-            val len = max(hypot(dx, dy), 1f)
-            dx /= len; dy /= len
-            return PointF(top.x + dx * dp(32), top.y + dy * dp(32))
+        // Handle layout in screen space. The old anchors followed
+        // the box's own top/right edges, so a strong yaw swung
+        // Xoay and Ngửa onto each other and taps hit the wrong
+        // icon. Anchors are now fixed screen sides of the box's
+        // screen bounds (Xoay above, Ngửa right, resize at the
+        // bottom-right corner), then a separation pass pushes any
+        // pair closer than 72dp apart and clamps all three inside
+        // the stage. Icons still travel with the box, but their
+        // relative layout never collapses when it rotates.
+        fun handlePositions(box: EditableBox): Array<PointF> {
+            var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
+            var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+            for (i in 0 until 8) {
+                val sp = toScreen(PointF(
+                    box.corners[i * 2].toFloat(), box.corners[i * 2 + 1].toFloat()
+                ))
+                minX = min(minX, sp.x); maxX = max(maxX, sp.x)
+                minY = min(minY, sp.y); maxY = max(maxY, sp.y)
+            }
+            val midX = (minX + maxX) / 2
+            val midY = (minY + maxY) / 2
+            // Order: resize, rotate, tilt, lean. Lean sits on the
+            // left side, opposite Ngửa, so the four anchors start
+            // on four different sides before separation runs.
+            val pts = arrayOf(
+                PointF(maxX + dp(16), maxY + dp(16)),
+                PointF(midX, minY - dp(42)),
+                PointF(maxX + dp(42), midY),
+                PointF(minX - dp(42), midY)
+            )
+            val minSep = dp(72).toFloat()
+            val marginX = dp(30).toFloat()
+            val marginTop = dp(30).toFloat()
+            val marginBottom = dp(30).toFloat()
+            fun clampAll() {
+                for (p in pts) {
+                    p.x = p.x.coerceIn(marginX, max(marginX, width - marginX))
+                    p.y = p.y.coerceIn(marginTop, max(marginTop, height - marginBottom))
+                }
+            }
+            // Separation pass for all four handles, lean included.
+            // Boundary-aware: when clamping at a stage edge eats
+            // half the push, the other handle takes the full
+            // remaining distance, so edge boxes keep minSep too.
+            repeat(32) {
+                clampAll()
+                for (a in pts.indices) {
+                    for (b in a + 1 until pts.size) {
+                        var dx = pts[b].x - pts[a].x
+                        var dy = pts[b].y - pts[a].y
+                        var dist = hypot(dx, dy)
+                        if (dist < 0.01f) { dx = 1f; dy = 0f; dist = 1f }
+                        if (dist < minSep) {
+                            val push = (minSep - dist) / 2
+                            val ux = dx / dist; val uy = dy / dist
+                            pts[a].x -= ux * push; pts[a].y -= uy * push
+                            pts[b].x += ux * push; pts[b].y += uy * push
+                            clampAll()
+                            if (hypot(pts[b].x - pts[a].x, pts[b].y - pts[a].y) < minSep) {
+                                pts[b].x = pts[a].x + ux * minSep
+                                pts[b].y = pts[a].y + uy * minSep
+                                clampAll()
+                            }
+                            if (hypot(pts[b].x - pts[a].x, pts[b].y - pts[a].y) < minSep) {
+                                pts[a].x = pts[b].x - ux * minSep
+                                pts[a].y = pts[b].y - uy * minSep
+                                clampAll()
+                            }
+                        }
+                    }
+                }
+            }
+            clampAll()
+            return pts
         }
 
-        fun tiltHandlePos(box: EditableBox): PointF {
-            val c = toScreen(box.center())
-            val right = toScreen(PointF(
-                ((box.corners[2] + box.corners[10]) / 2).toFloat(),
-                ((box.corners[3] + box.corners[11]) / 2).toFloat()
-            ))
-            var dx = right.x - c.x; var dy = right.y - c.y
-            val len = max(hypot(dx, dy), 1f); dx /= len; dy /= len
-            return PointF(right.x + dx * dp(32), right.y + dy * dp(32))
-        }
+        fun resizeHandlePos(box: EditableBox): PointF = handlePositions(box)[0]
+        fun rotateHandlePos(box: EditableBox): PointF = handlePositions(box)[1]
+        fun tiltHandlePos(box: EditableBox): PointF = handlePositions(box)[2]
+        fun leanHandlePos(box: EditableBox): PointF = handlePositions(box)[3]
 
 
         override fun onDraw(canvas: Canvas) {
@@ -2570,6 +2912,24 @@ class MainActivity : Activity() {
                 pointInFace(box, p, intArrayOf(2, 3, 7, 6))
         }
 
+        // Generous box hit area in screen px: inside either face,
+        // near any corner/edge, or inside the screen bbox padded
+        // by 30dp. Thin tilted boxes were nearly impossible to
+        // grab while zoomed, so the image panned instead.
+        private fun boxHit(box: EditableBox, img: PointF, sx: Float, sy: Float): Boolean {
+            if (pointInBox(box, img)) return true
+            var minX = Float.MAX_VALUE; var maxX = -Float.MAX_VALUE
+            var minY = Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+            for (i in 0 until 8) {
+                val sp = toScreen(PointF(box.corners[i * 2].toFloat(), box.corners[i * 2 + 1].toFloat()))
+                if (hypot(sx - sp.x, sy - sp.y) < dp(36)) return true
+                minX = min(minX, sp.x); maxX = max(maxX, sp.x)
+                minY = min(minY, sp.y); maxY = max(maxY, sp.y)
+            }
+            val pad = dp(30).toFloat()
+            return sx in (minX - pad)..(maxX + pad) && sy in (minY - pad)..(maxY + pad)
+        }
+
         private fun pointInFace(box: EditableBox, p: PointF, idx: IntArray): Boolean {
             var inside = false
             var j = idx.size - 1
@@ -2586,6 +2946,53 @@ class MainActivity : Activity() {
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
             scaleDetector.onTouchEvent(event)
+            // Two-finger tap tracking runs before the pinch/pan
+            // branch below, which would otherwise swallow it.
+            when (event.actionMasked) {
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (event.pointerCount == 2 &&
+                        System.currentTimeMillis() - firstDownAt < 400
+                    ) {
+                        twoFingerCandidate = true
+                        twoFingerStartX = (event.getX(0) + event.getX(1)) / 2
+                        twoFingerStartY = (event.getY(0) + event.getY(1)) / 2
+                        twoFingerStartSpan = hypot(
+                            event.getX(0) - event.getX(1),
+                            event.getY(0) - event.getY(1)
+                        )
+                        twoFingerStartZoom = zoom
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (twoFingerCandidate && event.pointerCount == 2) {
+                        val cx = (event.getX(0) + event.getX(1)) / 2
+                        val cy = (event.getY(0) + event.getY(1)) / 2
+                        val span = hypot(
+                            event.getX(0) - event.getX(1),
+                            event.getY(0) - event.getY(1)
+                        )
+                        // Any pinch movement cancels undo: centroid
+                        // drift, finger-span change, or an actual
+                        // zoom change from the scale detector.
+                        if (hypot(cx - twoFingerStartX, cy - twoFingerStartY) > dp(24) ||
+                            abs(span - twoFingerStartSpan) > dp(24) ||
+                            abs(zoom - twoFingerStartZoom) > 0.01f
+                        ) twoFingerCandidate = false
+                    }
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    if (twoFingerCandidate &&
+                        System.currentTimeMillis() - firstDownAt < 500
+                    ) {
+                        twoFingerCandidate = false
+                        dragMode = 0; dragSnapshot = null
+                        performUndo()
+                        return true
+                    }
+                    twoFingerCandidate = false
+                }
+                MotionEvent.ACTION_CANCEL -> twoFingerCandidate = false
+            }
             if (event.pointerCount > 1) {
                 dragMode = 4
                 lastX = event.getX(0); lastY = event.getY(0)
@@ -2594,14 +3001,19 @@ class MainActivity : Activity() {
             val img = toImage(event.x, event.y)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    parent?.requestDisallowInterceptTouchEvent(true)
                     lastX = event.x; lastY = event.y
+                    downX = event.x; downY = event.y
+                    downOutsideBox = false
+                    firstDownAt = System.currentTimeMillis()
+                    twoFingerCandidate = false
                     dragSnapshot = snapshot()
                     val sel = if (selectedPart > 0) boxes[selectedPart - 1] else null
                     dragJoint = -1
                     if (selectedPart == 0 && partVisible[0]) {
                         val p = pose
                         if (p != null) {
-                            var bestDist = dp(32).toFloat()
+                            var bestDist = dp(44).toFloat()
                             for (i in CORE_JOINTS) {
                                 val sp = toScreen(PointF(
                                     p.joints2d[i][0].toFloat(),
@@ -2612,27 +3024,51 @@ class MainActivity : Activity() {
                             }
                         }
                     }
+                    // Nearest visible handle wins. Hit circles are
+                    // generous, so priority order alone could pick
+                    // the wrong icon where circles overlap; distance
+                    // to the icon centre decides. Hidden handles are
+                    // not touchable at all.
+                    var handleMode = 0
+                    if (handlesVisible && sel != null && partVisible[selectedPart]) {
+                        val pts = handlePositions(sel)
+                        val modes = intArrayOf(2, 3, 5, 7) // resize, rotate, tilt, lean
+                        var best = dp(46).toFloat()
+                        for (i in pts.indices) {
+                            val d = hypot(event.x - pts[i].x, event.y - pts[i].y)
+                            if (d < best) { best = d; handleMode = modes[i] }
+                        }
+                    }
                     dragMode = when {
                         dragJoint >= 0 -> 6
-                        sel != null && partVisible[selectedPart] &&
-                            hypot(event.x - resizeHandlePos(sel).x, event.y - resizeHandlePos(sel).y) < dp(28) -> 2
-                        sel != null && partVisible[selectedPart] &&
-                            hypot(event.x - tiltHandlePos(sel).x, event.y - tiltHandlePos(sel).y) < dp(30) -> 5
-                        sel != null && partVisible[selectedPart] &&
-                            hypot(event.x - rotateHandlePos(sel).x, event.y - rotateHandlePos(sel).y) < dp(30) -> 3
+                        handleMode != 0 -> handleMode
                         else -> {
+                            // Selected box first, then the other;
+                            // image pan only when both miss.
                             var hit = -1
-                            for (bi in 0..1) {
+                            val order = if (selectedPart > 0)
+                                listOf(selectedPart - 1, 1 - (selectedPart - 1))
+                            else listOf(0, 1)
+                            for (bi in order) {
                                 val b = boxes[bi]
-                                if (b != null && partVisible[bi + 1] && pointInBox(b, img)) hit = bi
+                                if (hit < 0 && b != null && partVisible[bi + 1] &&
+                                    boxHit(b, img, event.x, event.y)) hit = bi
                             }
                             if (hit >= 0) {
+                                // Tapping a box brings the icons back.
+                                if (!handlesVisible) {
+                                    handlesVisible = true
+                                    invalidate()
+                                }
                                 if (selectedPart != hit + 1) {
                                     selectedPart = hit + 1
                                     refreshControls()
                                 }
                                 1
-                            } else 4
+                            } else {
+                                downOutsideBox = true
+                                4
+                            }
                         }
                     }
                     return true
@@ -2647,22 +3083,33 @@ class MainActivity : Activity() {
                             box.shiftPxY += dyScreen / s
                             box.recompute()
                         }
+                        // Resize by drag direction: left/right only
+                        // changes width, up/down only changes length.
+                        // Exponential factors keep the feel even at
+                        // any current size; about 180dp of drag
+                        // doubles or halves that one dimension.
                         2 -> if (box != null) {
-                            val c = box.center()
-                            val before = hypot(
-                                box.corners[10] - c.x, box.corners[11] - c.y
+                            val unit = dp(180).toFloat()
+                            scaleBox(
+                                box,
+                                exp(dxScreen / unit),
+                                exp(dyScreen / unit)
                             )
-                            val after = hypot((img.x - c.x).toDouble(), (img.y - c.y).toDouble())
-                            if (before > 1) {
-                                val f = (after / before).toFloat().coerceIn(0.5f, 2f)
-                                scaleBox(box, f, f)
-                            }
                         }
                         // Rotate handle = 3D orbit, like HTML Space+drag:
                         // horizontal drag yaws, vertical drag pitches.
                         // A full screen-width drag is about one full turn.
                         3 -> if (box != null) orbitBox(box, dxScreen.toDouble() / max(width, 1) * 360.0, 0.0)
                         5 -> if (box != null) orbitBox(box, 0.0, -dyScreen.toDouble() / max(height, 1) * 360.0)
+                        // Lean/roll around the box anterior axis:
+                        // horizontal drag rolls it, full width drag
+                        // is about one full turn, same feel as Xoay.
+                        7 -> if (box != null) {
+                            box.leanDeg = wrap360(
+                                box.leanDeg + dxScreen.toDouble() / max(width, 1) * 360.0
+                            )
+                            box.recompute()
+                        }
                         4 -> if (zoom > 1f) {
                             panX += dxScreen; panY += dyScreen
                         }
@@ -2675,7 +3122,18 @@ class MainActivity : Activity() {
                     return true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (dragMode in 1..3 || dragMode == 5 || dragMode == 6) {
+                    // Tap outside every box: hide the icons so the
+                    // box can be seen clean. A real drag (pan) is
+                    // longer than tap slop and does not hide them.
+                    if (event.actionMasked == MotionEvent.ACTION_UP &&
+                        downOutsideBox &&
+                        hypot(event.x - downX, event.y - downY) < dp(12)
+                    ) {
+                        handlesVisible = false
+                        invalidate()
+                    }
+                    downOutsideBox = false
+                    if (dragMode in 1..3 || dragMode == 5 || dragMode == 6 || dragMode == 7) {
                         if (dragMode == 6 && filterId == Filters.BLUR_BG) {
                             applyFilter()
                         }

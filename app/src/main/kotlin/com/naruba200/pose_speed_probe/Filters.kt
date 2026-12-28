@@ -25,6 +25,11 @@ object Filters {
     const val CHARCOAL = "phac-chi-than-dam"
     const val CONTRAST = "tuong-phan"
     const val BLUR_BG = "mo-nen"
+    const val SHADE_DEEP = "bong-dam"
+    const val VALUE_EDGE = "3-muc-net"
+    const val FOLDS = "nep-gap"
+    const val FOLDS_COLOR = "nep-gap-mau"
+    const val SHADE_COLOR = "bong-sau-mau"
 
     // Grouped in reading order: plain, grayscale family, pencil
     // family, then colour filters. Labels name the visible effect
@@ -42,6 +47,11 @@ object Filters {
         OUTLINE to "Chỉ nét viền",
         CHARCOAL to "Chì than đậm",
         CONTRAST to "Tương phản",
+        SHADE_DEEP to "Bóng đậm",
+        VALUE_EDGE to "3 mức + nét",
+        FOLDS to "Nếp gấp",
+        FOLDS_COLOR to "Nếp gấp màu",
+        SHADE_COLOR to "Bóng sâu màu",
         BLUR_BG to "Mờ nền"
     )
 
@@ -66,6 +76,11 @@ object Filters {
             src, edgeStrength = 0.72f, tone = 1.95f, gamma = 1.48f,
             claheBlend = 0.65f, floor = 8f, charcoal = true
         )
+        SHADE_DEEP -> shadeFolds(src, color = false, foldGain = 0.35f, deep = 1f)
+        VALUE_EDGE -> valueEdge(src)
+        FOLDS -> shadeFolds(src, color = false, foldGain = 1f, deep = 0.4f)
+        FOLDS_COLOR -> shadeFolds(src, color = true, foldGain = 1f, deep = 0.3f)
+        SHADE_COLOR -> shadeFolds(src, color = true, foldGain = 0.35f, deep = 1f)
         BLUR_BG -> blurBackground(src, joints2d, personBox)
         else -> src
     }
@@ -322,6 +337,68 @@ object Filters {
                 (r.roundToInt().coerceIn(0,255) shl 16) or
                 (g.roundToInt().coerceIn(0,255) shl 8) or
                 b.roundToInt().coerceIn(0,255)
+        }
+        return Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+
+    // Shading/fold emphasis: CLAHE local contrast separates shadow
+    // shapes; high-frequency detail (gray minus blurred gray) is
+    // amplified so clothing folds and body shading read clearly.
+    // deep crushes shadows; color keeps hue by luma ratio.
+    private fun shadeFolds(src: Bitmap, color: Boolean, foldGain: Float, deep: Float): Bitmap {
+        val w = src.width; val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val base = clahe(grayOf(px), w, h, clip = 2.2f, blend = 0.6f)
+        val radius = max(2, min(w, h) / 90)
+        val blurred = boxBlur(boxBlur(base, w, h, radius), w, h, radius)
+        val edge = sobel(base, w, h)
+        val outPx = IntArray(px.size)
+        for (i in px.indices) {
+            var v = base[i] + (base[i] - blurred[i]) * (1.6f * foldGain)
+            v *= (1f - (edge[i] / 255f).coerceIn(0f, 1f) * 0.38f * foldGain)
+            val x = (v / 255f).coerceIn(0f, 1f)
+            val sCurve = x * x * (3f - 2f * x)
+            v = (x + (sCurve - x) * (0.35f + 0.55f * deep)).coerceIn(0f, 1f)
+                .pow(1f + 0.14f * deep) * 255f
+            if (!color) {
+                val g = v.roundToInt().coerceIn(0, 255)
+                outPx[i] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+            } else {
+                val c = px[i]
+                val r0 = ((c shr 16) and 0xFF).toFloat()
+                val g0 = ((c shr 8) and 0xFF).toFloat()
+                val b0 = (c and 0xFF).toFloat()
+                val oldL = max(0.299f * r0 + 0.587f * g0 + 0.114f * b0, 1f)
+                val ratio = v / oldL
+                var r = r0 * ratio; var g = g0 * ratio; var b = b0 * ratio
+                val avg = (r + g + b) / 3f
+                val sat = 1f + 0.18f * deep
+                r = avg + (r - avg) * sat; g = avg + (g - avg) * sat; b = avg + (b - avg) * sat
+                outPx[i] = (0xFF shl 24) or
+                    (r.roundToInt().coerceIn(0, 255) shl 16) or
+                    (g.roundToInt().coerceIn(0, 255) shl 8) or
+                    b.roundToInt().coerceIn(0, 255)
+            }
+        }
+        return Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    // Three value levels with fold edges drawn back in.
+    private fun valueEdge(src: Bitmap): Bitmap {
+        val w = src.width; val h = src.height
+        val px = IntArray(w * h)
+        src.getPixels(px, 0, w, 0, 0, w, h)
+        val gray = clahe(grayOf(px), w, h, clip = 2.0f, blend = 0.5f)
+        val edge = boxBlur(sobel(gray, w, h), w, h, 1)
+        val outPx = IntArray(px.size)
+        for (i in px.indices) {
+            val step = (gray[i] / 255f * 3).toInt().coerceIn(0, 2)
+            var v = step * 110f + 28f
+            v *= (1f - ((edge[i] - 12f) / 140f).coerceIn(0f, 1f) * 0.75f)
+            val g = v.roundToInt().coerceIn(0, 255)
+            outPx[i] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
         }
         return Bitmap.createBitmap(outPx, w, h, Bitmap.Config.ARGB_8888)
     }
