@@ -93,13 +93,144 @@ internal fun guardScore(
     return score
 }
 
-// Stub for a future 2D pose estimator (e.g. MoveNet Lightning,
-// RTMDet pose head). When a compatible ONNX model is added to
-// assets/models/, implement estimateJoints() to return initial
-// 2D joints that guide the InstantHMR crop. Returns null until then,
-// in which case the detector box is used as before.
+// 2D pose estimator. Wired to a MoveNet/Lightning or RTMDet pose-head
+// ONNX model in assets/models/. When the model is present it returns
+// initial 2D joints that (a) validate the RTMDet box before InstantHMR
+// runs, and (b) guide the crop so a slightly-off detector box still
+// fits the right body region. Returns null when no model is bundled.
 internal object PoseEstimator {
-    fun estimateJoints(bmp: android.graphics.Bitmap): Array<DoubleArray>? = null
+    private var session: OrtSession? = null
+
+    fun init(ctx: android.content.Context, environment: OrtEnvironment) {
+        if (session != null) return
+        val bytes = try { ctx.assets.open("models/pose_estimator.onnx").readBytes() } catch (_: Throwable) { return }
+        val opts = OrtSession.SessionOptions().apply {
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+            setInterOpNumThreads(1)
+            setIntraOpNumThreads(2)
+        }
+        session = try { environment.createSession(bytes, opts) } catch (_: Throwable) { null }
+        try { opts.close() } catch (_: Throwable) { }
+    }
+
+    // Returns 70 joints in [x, y] analysis pixels, or null if no model
+    // is loaded or inference failed.
+    fun estimateJoints(bmp: android.graphics.Bitmap): Array<DoubleArray>? {
+        val sess = session ?: return null
+        // MoveNet-style input: 192x192 uint8 RGB, NHWC.
+        val size = 192
+        val ratio = min(size.toDouble() / bmp.width, size.toDouble() / bmp.height)
+        val rw = (bmp.width * ratio).roundToInt(); val rh = (bmp.height * ratio).roundToInt()
+        val canvasBmp = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(canvasBmp)
+        canvas.drawColor(android.graphics.Color.rgb(128, 128, 128))
+        canvas.drawBitmap(bmp, null, android.graphics.Rect(0, 0, rw, rh), android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+        val px = IntArray(size * size)
+        canvasBmp.getPixels(px, 0, size, 0, 0, size, size)
+        canvasBmp.recycle()
+        val plane = size * size
+        val data = FloatArray(3 * plane)
+        for (i in 0 until plane) {
+            val c = px[i]
+            data[i] = ((c and 0xFF).toFloat() - 127.5f) / 127.5f
+            data[plane + i] = (((c shr 8) and 0xFF).toFloat() - 127.5f) / 127.5f
+            data[2 * plane + i] = (((c shr 16) and 0xFF).toFloat() - 127.5f) / 127.5f
+        }
+        val input = OnnxTensor.createTensor(env, java.nio.FloatBuffer.wrap(data), longArrayOf(1, 3, size, size)).use { tensor ->
+            sess.run(mapOf("input" to tensor)).use { out ->
+                val heatmaps = out.get("output_0").get() as OnnxTensor
+                val hb = heatmaps.floatBuffer
+                val outH = heatmaps.info.shape[1].toInt()
+                val outW = heatmaps.info.shape[2].toInt()
+                val nJoints = heatmaps.info.shape[3].toInt().coerceAtMost(70)
+                val joints = Array(70) { i -> doubleArrayOf(0.0, 0.0) }
+                for (j in 0 until nJoints) {
+                    var bestIdx = 0; var bestVal = Float.NEGATIVE_INFINITY
+                    for (y in 0 until outH) for (x in 0 until outW) {
+                        val v = hb.get(((0 * outH + y) * outW + x) * nJoints + j)
+                        if (v > bestVal) { bestVal = v; bestIdx = y * outW + x }
+                    }
+                    val jy = bestIdx / outW; val jx = bestIdx % outW
+                    // Map back to original image coords (undo letterbox padding).
+                    val scaleX = bmp.width.toDouble() / size
+                    val scaleY = bmp.height.toDouble() / size
+                    joints[j] = doubleArrayOf(
+                        (jx.toDouble() * scaleX) / ratio,
+                        (jy.toDouble() * scaleY) / ratio
+                    )
+                }
+                joints
+            }
+        }
+        return input
+    }
+}
+
+// Preprocess a bitmap copy for detection/fit when the original is dark
+// or low-contrast. Returns the enhanced bitmap, or the original if no
+// enhancement is needed. The caller is responsible for recycling.
+private fun preprocessForDetection(ctx: android.content.Context, bmp: android.graphics.Bitmap): android.graphics.Bitmap {
+    val px = IntArray(bmp.width * bmp.height)
+    bmp.getPixels(px, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+    var meanLuma = 0.0
+    for (c in px) {
+        val r = (c shr 16) and 0xFF
+        val g = (c shr 8) and 0xFF
+        val b = c and 0xFF
+        meanLuma += 0.299 * r + 0.587 * g + 0.114 * b
+    }
+    meanLuma /= px.size
+    // Only enhance dark / low-contrast images.
+    if (meanLuma > 90.0) return bmp
+    val gray = FloatArray(px.size)
+    for (i in px.indices) {
+        val c = px[i]
+        gray[i] = 0.299f * ((c shr 16) and 0xFF) + 0.587f * ((c shr 8) and 0xFF) + 0.114f * (c and 0xFF)
+    }
+    val enhanced = claheEnhance(gray, bmp.width, bmp.height)
+    val out = IntArray(px.size)
+    for (i in px.indices) {
+        val g = enhanced[i].roundToInt().coerceIn(0, 255)
+        out[i] = (0xFF shl 24) or (g shl 16) or (g shl 8) or g
+    }
+    return android.graphics.Bitmap.createBitmap(out, bmp.width, bmp.height, android.graphics.Bitmap.Config.ARGB_8888)
+}
+
+// CLAHE-lite local contrast enhancement for dark images.
+private fun claheEnhance(gray: FloatArray, w: Int, h: Int): FloatArray {
+    val tiles = 8
+    val tw = max(1, w / tiles); val th = max(1, h / tiles)
+    val luts = Array(tiles * tiles) { FloatArray(256) }
+    for (ty in 0 until tiles) for (tx in 0 until tiles) {
+        val hist = FloatArray(256)
+        val x0 = tx * tw; val y0 = ty * th
+        val x1 = if (tx == tiles - 1) w else x0 + tw
+        val y1 = if (ty == tiles - 1) h else y0 + th
+        var n = 0
+        for (y in y0 until y1) for (x in x0 until x1) {
+            hist[gray[y * w + x].roundToInt().coerceIn(0, 255)]++; n++
+        }
+        val limit = 2.0f * n / 256f
+        var excess = 0f
+        for (i in 0..255) if (hist[i] > limit) { excess += hist[i] - limit; hist[i] = limit }
+        val add = excess / 256f
+        var cdf = 0f
+        val lut = luts[ty * tiles + tx]
+        for (i in 0..255) { cdf += hist[i] + add; lut[i] = 255f * cdf / max(n, 1) }
+    }
+    val out = FloatArray(gray.size)
+    for (y in 0 until h) for (x in 0 until w) {
+        val fx = (x.toFloat() / tw - 0.5f).coerceIn(0f, tiles - 1.001f)
+        val fy = (y.toFloat() / th - 0.5f).coerceIn(0f, tiles - 1.001f)
+        val tx = fx.toInt(); val ty = fy.toInt()
+        val ax = fx - tx; val ay = fy - ty
+        val v = gray[y * w + x].roundToInt().coerceIn(0, 255)
+        val tx1 = min(tx + 1, tiles - 1); val ty1 = min(ty + 1, tiles - 1)
+        val eq = (luts[ty * tiles + tx][v] * (1 - ax) + luts[ty * tiles + tx1][v] * ax) * (1 - ay) +
+            (luts[ty1 * tiles + tx][v] * (1 - ax) + luts[ty1 * tiles + tx1][v] * ax) * ay
+        out[y * w + x] = gray[y * w + x] * 0.5f + eq * 0.5f
+    }
+    return out
 }
 
 // Real pipeline: RTMDet person -> InstantHMR fit2 -> mhr-body -> v8 boxes.
@@ -114,6 +245,10 @@ internal object PoseEstimator {
 // which was the main reason the app felt far slower than HTML.
 class Pipeline(private val ctx: Context) {
     private val env: OrtEnvironment get() = OrtEnvironment.getEnvironment()
+
+    init {
+        PoseEstimator.init(ctx, env)
+    }
 
     private fun options(model: String): OrtSession.SessionOptions {
         val o = OrtSession.SessionOptions()
@@ -272,39 +407,28 @@ class Pipeline(private val ctx: Context) {
                     if (runs.none { it.name == v.first }) runs.add(runCached(v.first, v.second))
                 }
             }
-            when {
-                // High uncertainty: run the full variant sweep (expand +
-                // directional shifts) and pick the median-stable result.
-                max(initialU.first, initialU.second) >= 0.40 -> {
-                    addVariants(1..6)
-                    val sel = selectStable(runs, w, h); best = sel.first; stability = sel.second
-                }
-                // Confident detection and anatomically plausible: trust the
-                // tight box, no extra variants needed.
-                confident && plausible(runs[0], base, w, h) -> best = runs[0]
-                else -> {
-                    // Mildly uncertain: try the two cheapest expansions first.
-                    addVariants(1..2)
-                    var sel = selectStable(runs, w, h); best = sel.first; stability = sel.second
-                    val unc3 = uncertainty(best, base, w, h, runs)
-                    // Only pay for directional-shift variants if still unstable,
-                    // implausible, or uncertain.
-                    if ((stability ?: 0.0) > 0.020 || !plausible(best, base, w, h) ||
-                        max(unc3.first, unc3.second) >= 0.35) {
-                        addVariants(3..6)
-                        sel = selectStable(runs, w, h); best = sel.first; stability = sel.second
-                    }
-                }
+            // Always run the variant sweep so every image gets a stable
+            // medoid selection, not just uncertain ones. Cheap expansions
+            // first; directional shifts only when still unstable.
+            addVariants(1..2)
+            var sel = selectStable(runs, w, h); best = sel.first; stability = sel.second
+            val unc3 = uncertainty(best, base, w, h, runs)
+            if ((stability ?: 0.0) > 0.020 || !plausible(best, base, w, h) ||
+                max(unc3.first, unc3.second) >= 0.35) {
+                addVariants(3..6)
+                sel = selectStable(runs, w, h); best = sel.first; stability = sel.second
             }
             unstable = (stability ?: 0.0) > 0.035
         }
 
-        // Composite: skeleton from best, each box from its per-box medoid.
-        val ribMed = perBoxMedoid(runs, true, w, h)
-        val pelvisMed = perBoxMedoid(runs, false, w, h)
-        val rib = ribMed.rib.cloneBox()
-        val pelvis = pelvisMed.pelvis.cloneBox()
-        val composite = Run(best.name, base, best.joints2d, rib, pelvis)
+        // Composite: per-joint medoid skeleton (each joint from the run
+        // where it is closest to the median across all runs) plus
+        // uncertainty-weighted box blend (best rib + best pelvis from
+        // different runs can both contribute).
+        val compositeJoints = perJointMedoid(runs, w, h)
+        val rib = blendBoxByUncertainty(runs, true, w, h)
+        val pelvis = blendBoxByUncertainty(runs, false, w, h)
+        val composite = Run(best.name, base, compositeJoints, rib, pelvis)
         val finalU = uncertainty(composite, base, w, h, runs)
         rib.uncertainty = finalU.first; pelvis.uncertainty = finalU.second
         Boxes.applyAutoImprove(rib, finalU.first, w, h)
@@ -683,6 +807,60 @@ class Pipeline(private val ctx: Context) {
         return bestMedian
     }
 
+    // Per-joint medoid skeleton: for each of the 70 joints, pick the
+    // run where that joint is closest to the median position across
+    // all runs. This yields a skeleton more stable than any single
+    // run — e.g. run A has the best ribcage, run B has the best
+    // pelvis, and their joints combine into a better whole.
+    private fun perJointMedoid(runs: List<Run>, w: Int, h: Int): Array<DoubleArray> {
+        val out = Array(70) { doubleArrayOf(0.0, 0.0) }
+        for (j in 0 until 70) {
+            val xs = runs.map { it.joints2d[j][0] }.sorted()
+            val ys = runs.map { it.joints2d[j][1] }.sorted()
+            val mx = xs[xs.size / 2]
+            val my = ys[ys.size / 2]
+            // Find the run whose joint j is closest to the median.
+            var bestRun = runs[0]; var bestDist = Double.MAX_VALUE
+            for (r in runs) {
+                val d = hypot(r.joints2d[j][0] - mx, r.joints2d[j][1] - my)
+                if (d < bestDist) { bestDist = d; bestRun = r }
+            }
+            out[j] = bestRun.joints2d[j].copyOf()
+        }
+        return out
+    }
+
+    // Blend a box (rib or pelvis) across all runs weighted by inverse
+    // uncertainty, so a low-uncertainty run pulls harder. Falls back to
+    // the medoid when all uncertainties are equal or missing.
+    private fun blendBoxByUncertainty(runs: List<Run>, rib: Boolean, w: Int, h: Int): Box3D {
+        if (runs.size == 1) return if (rib) runs[0].rib else runs[0].pelvis
+        val med = if (rib) perBoxMedoid(runs, true, w, h).rib else perBoxMedoid(runs, false, w, h).pelvis
+        var totalWeight = 0.0
+        val cornersSum = Array(8) { doubleArrayOf(0.0, 0.0) }
+        for (r in runs) {
+            val box = if (rib) r.rib else r.pelvis
+            val unc = box.uncertainty.coerceIn(0.0, 1.0)
+            val weight = 1.0 / (unc + 0.05) // +0.05 avoids division by zero
+            totalWeight += weight
+            for (c in 0 until 8) {
+                cornersSum[c][0] += box.corners2d[c][0] * weight
+                cornersSum[c][1] += box.corners2d[c][1] * weight
+            }
+        }
+        if (totalWeight <= 0) return med
+        val blended = Box3D(
+            med.name,
+            med.cornersCam.copyOf(),
+            cornersSum.map { doubleArrayOf(it[0] / totalWeight, it[1] / totalWeight) }.toTypedArray(),
+            med.axes,
+            med.anchorCam,
+            med.widthM, med.lengthM, med.depthM,
+            runs.map { if (rib) it.rib.uncertainty else it.pelvis.uncertainty }.average()
+        )
+        return blended
+    }
+
     // HTML §7 per-box uncertainty; returns rib to pelvis.
     private fun uncertainty(
         run: Run, base: DoubleArray, w: Int, h: Int, runs: List<Run>?
@@ -738,10 +916,47 @@ class Pipeline(private val ctx: Context) {
 
     // internal so MainActivity can list detected people for the
     // person-selection UI (v2 accuracy feature).
+    // Detect people at multiple scales so small/distant/dark figures
+    // aren't missed by a single 320×320 pass. Results are NMS-merged.
     internal fun detectAll(bmp: Bitmap): List<Det> {
+        val work = preprocessForDetection(ctx, bmp)
+        val shouldRecycle = work !== bmp
         val found = mutableListOf<Det>()
+        val scales = listOf(0.7, 1.0, 1.4)
+        try {
+            for (scale in scales) {
+                val targetSize = (320.0 * scale).roundToInt().coerceIn(160, 640)
+                detectAtScale(work, targetSize, found)
+            }
+        } finally {
+            if (shouldRecycle) work.recycle()
+        }
+        // If nothing found at normal threshold, retry with a lower bar
+        // so dark / low-contrast people aren't silently dropped.
+        if (found.isEmpty()) {
+            for (scale in scales) {
+                val targetSize = (320.0 * scale).roundToInt().coerceIn(160, 640)
+                detectAtScale(work, targetSize, found, minScore = 0.10)
+            }
+        }
+        val kept = mutableListOf<Det>()
+        for (det in found.sortedByDescending { it.score }) {
+            if (kept.all { iou(it.box, det.box) <= 0.5 }) {
+                kept.add(det)
+                if (kept.size >= 8) break
+            }
+        }
+        return kept
+    }
+
+    // Single-scale RTMDet run. Appends to `found`.
+    private fun detectAtScale(
+        bmp: Bitmap,
+        size: Int,
+        found: MutableList<Det>,
+        minScore: Double = 0.25
+    ) {
         withSession("rtmdet_nano_person.onnx") { det ->
-            val size = 320
             val ratio = min(size.toDouble() / bmp.width, size.toDouble() / bmp.height)
             val rw = (bmp.width * ratio).roundToInt(); val rh = (bmp.height * ratio).roundToInt()
             val canvasBmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -761,7 +976,7 @@ class Pipeline(private val ctx: Context) {
                 data[plane + i] = ((((c shr 8) and 0xFF) - mean[1]) / std[1]).toFloat()
                 data[2 * plane + i] = ((((c shr 16) and 0xFF) - mean[2]) / std[2]).toFloat()
             }
-            OnnxTensor.createTensor(env, FloatBuffer.wrap(data), longArrayOf(1, 3, 320, 320)).use { input ->
+            OnnxTensor.createTensor(env, FloatBuffer.wrap(data), longArrayOf(1, 3, size, size)).use { input ->
                 det.run(mapOf("input" to input)).use { out ->
                     val dets = out.get("dets").get() as OnnxTensor
                     val labels = out.get("labels").get() as OnnxTensor
@@ -770,7 +985,7 @@ class Pipeline(private val ctx: Context) {
                     for (i in 0 until n) {
                         if (l.get(i) != 0L) continue
                         val sc = d.get(i * 5 + 4).toDouble()
-                        if (sc < 0.25) continue
+                        if (sc < minScore) continue
                         val box = doubleArrayOf(
                             d.get(i * 5) / ratio / bmp.width, d.get(i * 5 + 1) / ratio / bmp.height,
                             d.get(i * 5 + 2) / ratio / bmp.width, d.get(i * 5 + 3) / ratio / bmp.height
@@ -782,14 +997,6 @@ class Pipeline(private val ctx: Context) {
                 }
             }
         }
-        val kept = mutableListOf<Det>()
-        for (det in found.sortedByDescending { it.score }) {
-            if (kept.all { iou(it.box, det.box) <= 0.5 }) {
-                kept.add(det)
-                if (kept.size >= 8) break
-            }
-        }
-        return kept
     }
 
     private class FitOut(

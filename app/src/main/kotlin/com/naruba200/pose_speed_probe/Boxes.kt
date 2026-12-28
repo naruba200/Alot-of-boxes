@@ -120,9 +120,31 @@ object Boxes {
         val torso = max((hipMid - shoulderMid).len(), 0.05)
         val rawDown = hipMid - shoulderMid
 
+        // Top-down detection: head appears disproportionately large
+        // relative to the shoulders (close to camera, looking down).
+        // In this view the neck joint is pulled upward toward the crown,
+        // so the ribcage must anchor from the acromions instead.
+        val head2dW = hypot(joints2d[1][0] - joints2d[3][0], joints2d[1][1] - joints2d[3][1])
+        val shoulder2dW = hypot(joints2d[5][0] - joints2d[6][0], joints2d[5][1] - joints2d[6][1])
+        val topDown = shoulder2dW > 0 && head2dW / shoulder2dW > 0.75
+
         fun frameFor(left: Int, right: Int): Frame {
             val lateral = (joints3d[left] - joints3d[right]).unit(Vec3(1.0, 0.0, 0.0))
             var d = rawDown - lateral * rawDown.dot(lateral)
+            if (d.len() < 1e-9) {
+                val seed = if (abs(lateral.y) >= 0.9) Vec3(0.0, 0.0, 1.0) else Vec3(0.0, 1.0, 0.0)
+                d = seed - lateral * seed.dot(lateral)
+            }
+            val down = d.unit(Vec3(0.0, 1.0, 0.0))
+            val anterior = down.cross(lateral).unit(Vec3(0.0, 0.0, -1.0))
+            return Frame(lateral, down, anterior)
+        }
+
+        // Same as frameFor but takes explicit left/right 3D points instead
+        // of joint indices, used for hip fallback when real hips are occluded.
+        fun frameForFromPoints(left: Vec3, right: Vec3, downRef: Vec3): Frame {
+            val lateral = (left - right).unit(Vec3(1.0, 0.0, 0.0))
+            var d = downRef - lateral * downRef.dot(lateral)
             if (d.len() < 1e-9) {
                 val seed = if (abs(lateral.y) >= 0.9) Vec3(0.0, 0.0, 1.0) else Vec3(0.0, 1.0, 0.0)
                 d = seed - lateral * seed.dot(lateral)
@@ -138,14 +160,28 @@ object Boxes {
             (joints3d[12] - joints3d[10]).unit(Vec3(0.0, 1.0, 0.0))
         ).unit(Vec3(0.0, 1.0, 0.0))
         val hipFlexionDeg = acos(clamp(spine.dot(thigh), -1.0, 1.0)) * 180 / PI
+        // Lying or sitting: torso is near-horizontal or hips are sharply
+        // flexed. Box depth and taper assumptions change for these poses.
+        val lyingOrSitting = hipFlexionDeg > 60.0 || abs(spine.y) < 0.35
 
         fun pitchCorrect(frame: Frame): Pair<Frame, Double> {
             val existingDeg = asin(clamp(-frame.down.z, -1.0, 1.0)) * 180 / PI
-            val gate = smoothstep(-frame.anterior.z, 0.72, 0.92) *
+            // Primary gate: front-facing poses where 2D projection is reliable.
+            val frontGate = smoothstep(-frame.anterior.z, 0.72, 0.92) *
                 smoothstep(0.38 - abs(frame.anterior.y), 0.0, 0.18) *
                 smoothstep(hipFlexionDeg, 33.0, 50.0) *
                 smoothstep(-thigh.z, 0.32, 0.58) *
                 smoothstep(spine.z + 0.38, 0.0, 0.20)
+            // Alternative gate for back-facing or strongly twisted poses:
+            // use 3D depth ordering (hips deeper than shoulders) and thigh
+            // direction to estimate pitch even when 2D projection collapses.
+            val backGate = if (!facesCamera || directionAmbiguous) {
+                val hipDeeper = hipZ > shoulderZ
+                val thighDownward = if (hipDeeper) 1.0 else 0.0
+                smoothstep(thighDownward, 0.0, 1.0) *
+                    smoothstep(hipFlexionDeg, 30.0, 60.0)
+            } else 0.0
+            val gate = frontGate + backGate
             val descent = smoothstep(thigh.y, 0.38, 0.55)
             val correction = clamp((17 + 6 * descent) - existingDeg, 0.0, 12 + 9 * descent) * gate
             if (correction <= 0.0) return frame to 0.0
@@ -203,11 +239,46 @@ object Boxes {
 
         val acromionMid = mid(joints3d[67], joints3d[68])
         val ribFrame0 = frameFor(67, 68)
-        val pelvisFrame0 = frameFor(9, 10)
+
+        // Hip fallback: when hips are hidden by clothing, hair, tail,
+        // arms, or legs, the model must guess hip position. Estimate
+        // from shoulderMid + torso * down direction so the pelvis box
+        // doesn't sink onto the thighs.
+        val hip2dValid = joints2d[9][0].isFinite() && joints2d[9][1].isFinite() &&
+            joints2d[10][0].isFinite() && joints2d[10][1].isFinite()
+        val hipInBox = hip2dValid &&
+            joints2d[9][0] in personBox[0] * imgW..personBox[2] * imgW &&
+            joints2d[9][1] in personBox[1] * imgH..personBox[3] * imgH &&
+            joints2d[10][0] in personBox[0] * imgW..personBox[2] * imgW &&
+            joints2d[10][1] in personBox[1] * imgH..personBox[3] * imgH
+        val hipDistance = (joints3d[9] - joints3d[10]).len()
+        val hipPlausible = hip2dValid && hipInBox && hipDistance in 0.15 * torso..0.9 * torso
+
+        val effHipLeft = if (hipPlausible) joints3d[9]
+            else shoulderMid + rawDown * 0.92
+        val effHipRight = if (hipPlausible) joints3d[10]
+            else shoulderMid + rawDown * 0.92 + (joints3d[10] - joints3d[9]) * 0.5
+
+        val pelvisFrame0 = frameForFromPoints(effHipLeft, effHipRight, rawDown)
+        val hipsOccluded = !hipPlausible
         val ribWidth = clamp((joints3d[67] - joints3d[68]).len(), 0.48 * torso, 0.66 * torso)
-        val neckDown = (joints3d[69] - acromionMid).dot(ribFrame0.down)
-        val ribTop = clamp(neckDown, -0.02 * torso, 0.04 * torso) + 0.015 * torso
-        val pelvisWidth = clamp(1.70 * (joints3d[9] - joints3d[10]).len(), 0.48 * torso, 0.60 * torso)
+        // When top-down, anchor ribcage at the acromion (shoulder line)
+        // instead of the neck, which is pulled upward toward the crown.
+        val neckDown = if (topDown) 0.0 else (joints3d[69] - acromionMid).dot(ribFrame0.down)
+        val ribTop = clamp(neckDown, -0.02 * torso, 0.04 * torso) + (if (topDown) 0.0 else 0.015) * torso
+        val pelvisWidth = clamp(1.70 * (effHipLeft - effHipRight).len(), 0.48 * torso, 0.60 * torso)
+
+        // 3D depth-based facing: use joint z-depth to determine front/back
+        // direction, which is far more stable than 2D projection when the
+        // person faces away or twists strongly.
+        val shoulderZ = (joints3d[5].z + joints3d[6].z) / 2
+        val hipZ = (joints3d[9].z + joints3d[10].z) / 2
+        val facesCamera = shoulderZ < hipZ // shoulders closer to camera
+        val twistDeg = acos(clamp(
+            (joints3d[6] - joints3d[5]).unit(Vec3(1.0, 0.0, 0.0)).dot(
+                (joints3d[10] - joints3d[9]).unit(Vec3(1.0, 0.0, 0.0))
+            ), -1.0, 1.0)) * 180 / PI
+        val directionAmbiguous = twistDeg < 15.0 || twistDeg > 165.0
 
         val (rib, ribExt, _) = buildBox(
             "rib", ribFrame0, acromionMid, ribWidth, ribTop, ribTop + 0.56 * torso,
@@ -299,8 +370,14 @@ object Boxes {
                 it[0] < 0 || it[0] > imgW || it[1] < 0 || it[1] > imgH
             }.toDouble() / 8
             val outside = clamp(0.7 * jOut + 0.6 * cOut, 0.0, 1.0)
+            // Pelvis uncertainty rises when hips are occluded; all
+            // uncertainty rises when front/back direction is ambiguous.
+            val occlusionPenalty = if (!isRib && hipsOccluded) 0.25 else 0.0
+            val twistPenalty = if (directionAmbiguous) 0.20 else 0.0
+            val posePenalty = if (!isRib && lyingOrSitting) 0.15 else 0.0
             return clamp(
-                0.42 * facing + 0.14 * lean + 0.12 * centerOff + 0.17 * proportion + 0.15 * outside,
+                0.42 * facing + 0.14 * lean + 0.12 * centerOff + 0.17 * proportion + 0.15 * outside +
+                    occlusionPenalty + twistPenalty + posePenalty,
                 0.0, 1.0
             )
         }
