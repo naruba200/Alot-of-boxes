@@ -1072,7 +1072,7 @@ class MainActivity : Activity() {
     // Person selection UI (v2 accuracy): show each detected person as a
     // thumbnail crop with confidence score; user picks which one gets
     // boxes. Fixes the main multi-person failure mode.
-    private fun showPersonSelection(bmp: Bitmap, detections: List<Pipeline.Det>, gen: Int) {
+    private fun showPersonSelection(bmp: Bitmap, detections: List<Det>, gen: Int) {
         currentScreen = "person_select"
         val scroll = ScrollView(this).apply { setBackgroundColor(BG) }
         val root = LinearLayout(this).apply {

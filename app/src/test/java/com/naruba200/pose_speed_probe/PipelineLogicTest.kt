@@ -1,7 +1,7 @@
 package com.naruba200.pose_speed_probe
 
-import com.naruba200.pose_speed_probe.Pipeline.GuardM
-import com.naruba200.pose_speed_probe.Pipeline.Run
+import com.naruba200.pose_speed_probe.GuardM
+import com.naruba200.pose_speed_probe.Run
 import org.junit.Test
 import kotlin.math.*
 

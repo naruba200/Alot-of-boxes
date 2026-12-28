@@ -20,6 +20,26 @@ import kotlin.math.*
 
 // ---- Top-level internal helpers (extracted from Pipeline for unit testing) ----
 
+// Data classes used by the pipeline guard logic. Kept at top level so
+// unit tests can construct them without an Android Context or ONNX.
+internal class Run(
+    val name: String, val box: DoubleArray,
+    val joints2d: Array<DoubleArray>, val rib: Box3D, val pelvis: Box3D,
+    val joints3d: Array<Vec3> = Array(70) { Vec3(0.0, 0.0, 0.0) },
+    val vertices: FloatArray = FloatArray(0),
+    val camTrans: Vec3 = Vec3(0.0, 0.0, 0.0)
+) {
+    fun renamed(name: String, box: DoubleArray) =
+        Run(name, box, joints2d, rib, pelvis, joints3d, vertices, camTrans)
+}
+
+internal class Det(val box: DoubleArray, val score: Double)
+
+internal class GuardM(
+    val torso: Double, val shoulderTorso: Double, val hipTorso: Double,
+    val center: DoubleArray, val coreInside: Int, val cornersInside: Int
+)
+
 // Intersection-over-union of two normalized boxes [x1, y1, x2, y2].
 internal fun iou(a: DoubleArray, b: DoubleArray): Double {
     val iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
@@ -149,17 +169,6 @@ class Pipeline(private val ctx: Context) {
 
 
     // ---- Full HTML pipeline: detector guard + adaptive multicrop 1/3/7 ----
-    internal class Run(
-        val name: String, val box: DoubleArray,
-        val joints2d: Array<DoubleArray>, val rib: Box3D, val pelvis: Box3D,
-        val joints3d: Array<Vec3> = Array(70) { Vec3(0.0, 0.0, 0.0) },
-        val vertices: FloatArray = FloatArray(0),
-        val camTrans: Vec3 = Vec3(0.0, 0.0, 0.0)
-    ) {
-        fun renamed(name: String, box: DoubleArray) =
-            Run(name, box, joints2d, rib, pelvis, joints3d, vertices, camTrans)
-    }
-    internal class Det(val box: DoubleArray, val score: Double)
 
     // hintBox: person box derived from user-corrected joints.
     // InstantHMR has no joint-prompt input (image/cliff/crop/cam
@@ -545,11 +554,6 @@ class Pipeline(private val ctx: Context) {
         }
         return out
     }
-
-    internal class GuardM(
-        val torso: Double, val shoulderTorso: Double, val hipTorso: Double,
-        val center: DoubleArray, val coreInside: Int, val cornersInside: Int
-    )
 
     private fun guardTrigger(run: Run, base: DoubleArray, fallback: Run, w: Int, h: Int): List<String> {
         val out = mutableListOf<String>()
